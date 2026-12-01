@@ -1,6 +1,6 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# Helios PR Guardian (`helios-xbox-pr-agent`)
+# Helios PR Guardian (`helios-PR-agent`)
 
 Cloudflare Workers multi-repo AI PR review agent forked from [`antongulin/robin`](https://github.com/antongulin/robin) (MIT), pre-configured with deep project knowledge for **[`KB01111/helios`](https://github.com/KB01111/helios)** and extensible to any future repository via one-click GitHub App installation.
 

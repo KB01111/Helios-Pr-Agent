@@ -25,7 +25,7 @@ export function buildGitHubAppManifest(publicBaseUrl: string, appName = "Helios 
   const base = publicBaseUrl.replace(/\/+$/, "");
   return {
     name: appName,
-    url: "https://github.com/KB01111/helios-xbox-pr-agent",
+    url: "https://github.com/KB01111/helios-PR-agent",
     hook_attributes: {
       url: `${base}/webhook`,
       active: true,

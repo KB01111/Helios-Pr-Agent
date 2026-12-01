@@ -292,7 +292,7 @@ export class LLMClient {
     const defaultHeaders = this.openCodeGo
       ? { "x-opencode-session": crypto.randomUUID(), "user-agent": "helios-pr-agent/1" }
       : this.provider === "openrouter"
-        ? { "HTTP-Referer": "https://github.com/KB01111/helios-xbox-pr-agent", "X-Title": "Helios PR Guardian" }
+        ? { "HTTP-Referer": "https://github.com/KB01111/helios-PR-agent", "X-Title": "Helios PR Guardian" }
         : undefined;
     const Client = this.mistral ? MistralCompatibleOpenAI : OpenAI;
     this.client = new Client({

@@ -1,5 +1,5 @@
 {
-  "name": "helios-xbox-pr-agent",
+  "name": "helios-pr-agent",
   "version": "1.0.0",
   "private": true,
   "description": "Cloudflare Workers multi-repo AI PR review agent (forked from antongulin/robin) tailored for KB01111/helios-xbox with OpenCode Go primary & OpenRouter fallback",
