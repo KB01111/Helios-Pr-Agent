@@ -1,0 +1,27 @@
+{
+  "name": "helios-xbox-pr-agent",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Cloudflare Workers multi-repo AI PR review agent (forked from antongulin/robin) tailored for KB01111/helios-xbox with OpenCode Go primary & OpenRouter fallback",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "deploy:local": "wrangler deploy -c wrangler.local.jsonc",
+    "deploy:dry-run": "wrangler deploy --dry-run",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "db:migrate:local": "wrangler d1 migrations apply helios-pr-agent-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply helios-pr-agent-db --remote"
+  },
+  "dependencies": {
+    "openai": "^4.104.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261127.1",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.169.1"
+  }
+}

@@ -1,0 +1,74 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "helios-xbox-pr-agent",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true
+  },
+
+  // Non-secret runtime defaults (override secrets via `wrangler secret put`)
+  "vars": {
+    // Primary: OpenCode Go (DeepSeek V4.1 Flash 1017 with high thinking)
+    "OPENCODE_GO_BASE_URL": "https://opencode.ai/inference/go/openai/v1",
+    "OPENCODE_GO_MODEL": "deepseek-v4.1-flash",
+    "OPENCODE_GO_REASONING_EFFORT": "high",
+
+    // Fallback: OpenRouter (exact checkpoint match + optional free-tier secondary)
+    "OPENROUTER_BASE_URL": "https://openrouter.ai/api/v1",
+    "OPENROUTER_MODEL": "deepseek/deepseek-v4.1-flash-1017",
+    "OPENROUTER_FREE_FALLBACK_MODEL": "openrouter/free",
+    "OPENROUTER_REASONING_EFFORT": "high",
+
+    // Optional Cloudflare AI Gateway (set both to route OpenRouter through AI Gateway)
+    "CF_ACCOUNT_ID": "",
+    "CF_AI_GATEWAY_ID": "",
+
+    // Agent review budgets tuned for high-reasoning models on Cloudflare Workflows Free Tier
+    "DEFAULT_AGENT_MAX_TURNS": "3",
+    "ENABLE_EVIDENCE_VERIFIER": "true",
+    // Optional explicit public URL; leave empty to infer automatically from incoming request host
+    "APP_PUBLIC_URL": ""
+  },
+
+  // Durable multi-step pipelines (Workers Free Tier: 3,000 steps/day)
+  "workflows": [
+    {
+      "name": "pr-review-workflow",
+      "binding": "REVIEW_WORKFLOW",
+      "class_name": "PrReviewWorkflow"
+    },
+    {
+      "name": "repo-index-workflow",
+      "binding": "INDEX_WORKFLOW",
+      "class_name": "RepoIndexWorkflow"
+    }
+  ],
+
+  // D1 SQLite database (Workers Free Tier: 5 GB storage, 5M reads/day, 100k writes/day)
+  // Run `wrangler d1 create helios-pr-agent-db` and replace database_id below.
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "helios-pr-agent-db",
+      "database_id": "REPLACE_WITH_D1_DATABASE_ID",
+      "migrations_dir": "migrations"
+    }
+  ],
+
+  // Vectorize index for per-repo semantic RAG (Workers Free Tier: 5M stored dims, 30M queried/mo)
+  // Run `wrangler vectorize create helios-pr-agent-index --dimensions=768 --metric=cosine`
+  // and `wrangler vectorize create-metadata-index helios-pr-agent-index --property-name=repo --type=string`
+  "vectorize": [
+    {
+      "binding": "VECTORIZE",
+      "index_name": "helios-pr-agent-index"
+    }
+  ],
+
+  // Workers AI for free embeddings (@cf/baai/bge-base-en-v1.5, 10k Neurons/day free)
+  "ai": {
+    "binding": "AI"
+  }
+}
