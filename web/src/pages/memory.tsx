@@ -1,16 +1,25 @@
 import { Archive, Check, Download, Plus, Sparkles, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useState, type FormEvent } from "react";
 import { PageTitle } from "@/components/page";
 import { Badge, Button, Card, CardHeader, Empty, ErrorBox, Field, Input, Select, Spinner, Switch, Textarea, relTime, useAction } from "@/components/ui";
-import { useApi, useQuery, type MemoryEntry } from "@/lib/api";
+import { isValidRepo, useApi, useQuery, type MemoryEntry } from "@/lib/api";
 import { useSearchParam } from "@/lib/router";
 
 export default function MemoryPage() {
   const api = useApi();
   const agents = useQuery(() => api.agents());
-  const repos = Array.from(new Set((agents.data ?? []).flatMap((a) => a.target_repos))).sort();
   const [repo, setRepo] = useSearchParam("repo");
+  const [typed, setTyped] = useState("");
+  // Include the opened repo even if no agent targets it (memory is stored per repo regardless).
+  const repos = Array.from(new Set([...(agents.data ?? []).flatMap((a) => a.target_repos), ...(repo && isValidRepo(repo) ? [repo] : [])])).sort();
   const current = repo || repos[0] || "";
+  const openTyped = (e: FormEvent) => {
+    e.preventDefault();
+    const r = typed.trim();
+    if (!isValidRepo(r)) return;
+    setRepo(r);
+    setTyped("");
+  };
 
   return (
     <>
@@ -18,17 +27,25 @@ export default function MemoryPage() {
         title="Repo memory"
         description="Rules and facts the agent has learned per repository. Dismissed findings and @pr-agent remember add entries here."
         actions={
+          <>
+          <form onSubmit={openTyped} className="flex gap-2">
+            <Input value={typed} onChange={(e) => setTyped(e.target.value)} placeholder="owner/name" aria-label="Open a repository" aria-invalid={!!typed && !isValidRepo(typed)} className="w-44" />
+            <Button type="submit" variant="outline" disabled={!isValidRepo(typed)}>
+              Open
+            </Button>
+          </form>
           <Select value={current} onChange={(e) => setRepo(e.target.value)} aria-label="Repository" className="min-w-56">
             {!repos.length && <option value="">No repositories</option>}
             {repos.map((r) => (
               <option key={r}>{r}</option>
             ))}
           </Select>
+          </>
         }
       />
       {agents.loading && !agents.data ? <Spinner /> : agents.error ? <ErrorBox error={agents.error} onRetry={agents.reload} /> : current ? <RepoMemory repo={current} key={current} /> : (
         <Card>
-          <Empty title="No repositories enabled">Enable a repository first on the Repositories page.</Empty>
+          <Empty title="No repository selected">Type an owner/name above to open its memory, or enable a repository on the Repositories page.</Empty>
         </Card>
       )}
     </>
