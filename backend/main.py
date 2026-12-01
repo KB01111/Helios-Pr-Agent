@@ -2212,6 +2212,14 @@ async def github_app_health(request: Request) -> dict[str, Any]:
     return await github_app.health()
 
 
+@app.get("/github-app/repositories")
+async def github_app_repositories(request: Request) -> dict[str, Any]:
+    """Repositories the GitHub App can access (all installations) plus the URL to add more."""
+    _require_auth(request)
+    await asyncio.to_thread(runtime_settings.refresh)
+    return await github_app.list_repositories()
+
+
 @app.post("/github-app/webhook")
 async def github_app_fix_webhook(body: WebhookFixBody, request: Request) -> dict[str, Any]:
     """Point the App's webhook at this backend (repairs an App created before a public URL existed)."""

@@ -415,3 +415,95 @@ async def set_webhook_url(base_url: str, client: httpx.AsyncClient | None = None
     finally:
         if own:
             await client.aclose()
+
+
+# ---------------------------------------------------------------------------
+# Repository discovery (web dashboard: "set the agent up for more repos")
+# ---------------------------------------------------------------------------
+
+_MAX_INSTALLATIONS = 100
+_MAX_REPO_PAGES = 10  # 1000 repos per installation is plenty for a personal App
+
+
+def install_url() -> str | None:
+    """Where a user picks more repositories for the App (``None`` until the slug is known)."""
+    slug = app_slug()
+    return f"https://github.com/apps/{slug}/installations/new" if slug else None
+
+
+def _repo_summary(repo: dict[str, Any], installation: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "full_name": repo.get("full_name"),
+        "private": bool(repo.get("private")),
+        "archived": bool(repo.get("archived")),
+        "default_branch": repo.get("default_branch"),
+        "html_url": repo.get("html_url"),
+        "installation_id": installation.get("id"),
+        "account": (installation.get("account") or {}).get("login"),
+    }
+
+
+async def list_repositories(client: httpx.AsyncClient | None = None) -> dict[str, Any]:
+    """Every repository the App can access, across all of its installations.
+
+    Never raises; per-installation failures are reported in ``problems`` so one
+    suspended installation does not hide the rest.
+    """
+    if not app_configured():
+        return {"configured": False, "install_url": None, "repositories": [], "problems": [
+            "GitHub App credentials are not set on the backend"]}
+    own = client is None
+    client = client or httpx.AsyncClient(timeout=15.0)
+    repos: list[dict[str, Any]] = []
+    problems: list[str] = []
+    try:
+        headers = _app_headers()
+        if not app_slug():
+            info = await client.get(f"{GITHUB_API}/app", headers=headers)
+            if info.status_code == 200:
+                remember_app_slug((info.json() or {}).get("slug"))
+        resp = await client.get(f"{GITHUB_API}/app/installations?per_page={_MAX_INSTALLATIONS}", headers=headers)
+        if resp.status_code != 200:
+            problems.append(f"could not list installations (HTTP {resp.status_code})")
+            installs: list[dict[str, Any]] = []
+        else:
+            installs = [i for i in (resp.json() or []) if isinstance(i, dict)]
+        for inst in installs:
+            login = (inst.get("account") or {}).get("login") or inst.get("id")
+            if inst.get("suspended_at"):
+                problems.append(f"installation on {login} is suspended")
+                continue
+            try:
+                token = await installation_token(int(inst["id"]), client)
+            except (GitHubAppError, KeyError, TypeError, ValueError) as exc:
+                problems.append(f"installation on {login}: {exc}")
+                continue
+            inst_headers = {
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {token}",
+                "X-GitHub-Api-Version": "2022-11-28",
+            }
+            for page in range(1, _MAX_REPO_PAGES + 1):
+                r = await client.get(
+                    f"{GITHUB_API}/installation/repositories?per_page=100&page={page}", headers=inst_headers
+                )
+                if r.status_code != 200:
+                    problems.append(f"installation on {login}: listing repositories failed (HTTP {r.status_code})")
+                    break
+                batch = [x for x in ((r.json() or {}).get("repositories") or []) if isinstance(x, dict)]
+                for repo in batch:
+                    summary = _repo_summary(repo, inst)
+                    if summary["full_name"]:
+                        repos.append(summary)
+                        await asyncio.to_thread(remember_installation, str(summary["full_name"]), inst.get("id"))
+                if len(batch) < 100:
+                    break
+    except GitHubAppError as exc:
+        problems.append(str(exc))
+    except Exception as exc:
+        problems.append(f"GitHub API unreachable ({type(exc).__name__})")
+    finally:
+        if own:
+            await client.aclose()
+    repos.sort(key=lambda r: str(r["full_name"]).lower())
+    return {"configured": True, "install_url": install_url(), "repositories": repos, "problems": problems}
