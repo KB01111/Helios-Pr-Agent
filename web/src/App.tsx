@@ -5,6 +5,7 @@ import { Button, Card, cn, ErrorBox, Select, Spinner } from "./components/ui";
 import { getSelectedBackend, selectBackend, useApi, useQuery, type BackendId, type Me } from "./lib/api";
 import { navigate, useLocation } from "./lib/router";
 import AgentsPage from "./pages/agents";
+import GithubAppCallback from "./pages/github-app";
 import InboxPage from "./pages/inbox";
 import MemoryPage from "./pages/memory";
 import OverviewPage from "./pages/overview";
@@ -166,7 +167,7 @@ function Shell({ me }: { me: Me }) {
             <UserButton />
           </div>
         </header>
-        <div className="mx-auto w-full max-w-6xl p-4 sm:p-6 lg:p-8">{active.page()}</div>
+        <div className="mx-auto w-full max-w-6xl p-4 sm:p-6 lg:p-8">{path === "/github-app/callback" ? <GithubAppCallback /> : active.page()}</div>
       </main>
     </div>
   );

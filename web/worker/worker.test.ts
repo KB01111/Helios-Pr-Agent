@@ -2,6 +2,7 @@ import { exportJWK, generateKeyPair, SignJWT, type CryptoKey } from "jose";
 import { beforeAll, describe, expect, it } from "vitest";
 import { AuthError, frontendApiFromPublishableKey, isAllowed, verifySession, type AuthEnv } from "./auth";
 import { listBackends, pickBackend } from "./backends";
+import { completeManifest } from "./github-app";
 import { isAllowedRoute } from "./routes";
 
 const HOST = "epic-blowfish-2097.clerk.accounts.dev";
@@ -126,5 +127,31 @@ describe("pickBackend", () => {
     expect(pickBackend({ BACKEND_URL: "http://evil.dev", BACKEND_API_TOKEN: "x" })).toBeNull();
     expect(pickBackend({ BACKEND_URL: "https://a.dev", BACKEND_API_TOKEN: "x" }, "backup")?.id).toBe("primary");
     expect(listBackends({})).toEqual([]);
+  });
+});
+
+describe("completeManifest", () => {
+  const backend = { id: "backup", label: "Backup", url: "https://b.dev", token: "tok", ready: true } as const;
+  const app = { id: 7, slug: "my-app", name: "My App", html_url: "https://github.com/apps/my-app", pem: "PEM", webhook_secret: "whs" };
+  const ok = (b: unknown) => new Response(JSON.stringify(b), { status: 200 });
+
+  it("converts the code and stores the credentials on the backend", async () => {
+    const calls: { url: string; body?: string; auth?: string | null }[] = [];
+    const f = (async (url: string, init?: RequestInit) => {
+      calls.push({ url, body: init?.body as string, auth: new Headers(init?.headers).get("Authorization") });
+      return ok(url.includes("api.github.com") ? app : {});
+    }) as unknown as typeof fetch;
+    const r = await completeManifest("abc12345", backend, f);
+    expect(r).toMatchObject({ slug: "my-app", install_url: "https://github.com/apps/my-app/installations/new" });
+    expect(JSON.stringify(r)).not.toContain("PEM");
+    expect(calls[1].url).toBe("https://b.dev/config/settings");
+    expect(calls[1].auth).toBe("Bearer tok");
+    expect(JSON.parse(calls[1].body!).values).toEqual({ GITHUB_APP_ID: "7", GITHUB_APP_SLUG: "my-app", GITHUB_APP_PRIVATE_KEY: "PEM", GITHUB_APP_WEBHOOK_SECRET: "whs" });
+  });
+
+  it("rejects bad codes and reports a backend that refuses the credentials", async () => {
+    await expect(completeManifest("../x", backend)).rejects.toThrow(/invalid manifest code/);
+    const f = (async (url: string) => (url.includes("api.github.com") ? ok(app) : new Response("no", { status: 409 }))) as unknown as typeof fetch;
+    await expect(completeManifest("abc12345", backend, f)).rejects.toThrow(/refused its credentials/);
   });
 });

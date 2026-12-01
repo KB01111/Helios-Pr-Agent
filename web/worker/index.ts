@@ -11,6 +11,7 @@
 //   list of backend routes (worker/routes.ts).
 import { AuthError, verifySession, type AuthEnv } from "./auth";
 import { BACKEND_HEADER, listBackends, pickBackend, type BackendEnv } from "./backends";
+import { completeManifest, ManifestError } from "./github-app";
 import { isAllowedRoute, timeoutFor } from "./routes";
 
 export interface Env extends AuthEnv, BackendEnv {
@@ -94,7 +95,7 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
   }
 
   if (path === "/me" && request.method === "GET") {
-    const backends = session.authorized ? listBackends(env).map(({ id, label, ready }) => ({ id, label, ready })) : [];
+    const backends = session.authorized ? listBackends(env).map(({ id, label, ready, url }) => ({ id, label, ready, url })) : [];
     return json({
       userId: session.userId,
       orgId: session.orgId,
@@ -105,6 +106,17 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
   }
   if (!session.authorized) {
     return json({ detail: `user ${session.userId} is not on the dashboard allowlist` }, 403);
+  }
+  if (path === "/github-app/manifest/complete" && request.method === "POST") {
+    const backend = pickBackend(env, request.headers.get(BACKEND_HEADER));
+    if (!backend) return json({ detail: "no backend is configured on the dashboard Worker" }, 503);
+    try {
+      const body = (await request.json().catch(() => ({}))) as { code?: unknown };
+      return json(await completeManifest(body.code, backend));
+    } catch (err) {
+      if (err instanceof ManifestError) return json({ detail: err.message }, err.status);
+      return json({ detail: "could not complete the GitHub App setup" }, 502);
+    }
   }
   if (!isAllowedRoute(request.method, path)) return json({ detail: "not found" }, 404);
   return proxy(request, env, path, session.userId);

@@ -92,6 +92,7 @@ function makeApi(getToken: TokenGetter) {
     testProvider: (provider: string) => send<Record<string, unknown>>("POST", "/config/test", { provider }),
     appHealth: () => get<AppHealth>("/github-app/health"),
     appRepos: () => get<AppRepos>("/github-app/repositories"),
+    completeAppManifest: (code: string) => send<{ slug: string; name: string; html_url: string; install_url: string }>("POST", "/github-app/manifest/complete", { code }),
     fixWebhook: (base_url: string) => send<{ url: string }>("POST", "/github-app/webhook", { base_url }),
     quota: () => get<Quota>("/quota"),
 
@@ -170,6 +171,8 @@ export interface BackendInfo {
   label: string;
   /** URL and token are both configured on the Worker */
   ready: boolean;
+  /** Public base URL of the backend (not secret) */
+  url: string | null;
 }
 
 export interface Me {

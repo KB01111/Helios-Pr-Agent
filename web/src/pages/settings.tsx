@@ -2,7 +2,8 @@ import { CheckCircle2, ExternalLink, KeyRound, PlugZap } from "lucide-react";
 import { useEffect, useState } from "react";
 import { PageTitle } from "@/components/page";
 import { Badge, Button, Card, CardHeader, ErrorBox, Field, Input, Select, Spinner, Textarea, useAction } from "@/components/ui";
-import { useApi, useQuery } from "@/lib/api";
+import { getSelectedBackend, useApi, useQuery } from "@/lib/api";
+import { CreateAppCard } from "./github-app";
 
 const PROVIDERS = [
   { id: "openrouter", label: "OpenRouter", key: "OPENROUTER_API_KEY" },
@@ -28,6 +29,7 @@ export default function SettingsPage() {
   const api = useApi();
   const q = useQuery(() => api.settings());
   const app = useQuery(() => api.appHealth());
+  const me = useQuery(() => api.me());
   const { busy, run } = useAction();
   const [provider, setProvider] = useState("openrouter");
   const [model, setModel] = useState("");
@@ -146,6 +148,16 @@ export default function SettingsPage() {
             </div>
           </form>
         </Card>
+
+        {app.data && !app.data.ok && (me.data?.backends ?? []).length > 0 && (app.data.problems ?? []).some((p) => /credentials are not set/i.test(p)) && (
+          <CreateAppCard
+            webhookBase={(() => {
+              const list = me.data?.backends ?? [];
+              const chosen = getSelectedBackend();
+              return (list.find((b) => b.id === chosen) ?? list.find((b) => b.id === me.data?.defaultBackend) ?? list[0])?.url ?? null;
+            })()}
+          />
+        )}
 
         <Card>
           <CardHeader
