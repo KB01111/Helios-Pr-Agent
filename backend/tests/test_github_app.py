@@ -172,3 +172,54 @@ def test_fetch_facts_fails_open_when_credentials_lookup_breaks(monkeypatch):
 
     monkeypatch.setattr(decision_flow.github_app, "token_for_repo", boom)
     assert asyncio.run(decision_flow.fetch_facts("o/r", 1, "t")) is None  # nosec B101
+
+
+# ---------------------------------------------------------------------------
+# list_repositories (web dashboard repo onboarding)
+# ---------------------------------------------------------------------------
+
+API = github_app.GITHUB_API
+
+
+def _repo(n, private=False):
+    return {"full_name": f"octo/r{n}", "private": private, "default_branch": "main", "html_url": f"https://github.com/octo/r{n}"}
+
+
+def test_list_repositories_unconfigured(monkeypatch):
+    monkeypatch.delenv("GITHUB_APP_ID", raising=False)
+    out = asyncio.run(github_app.list_repositories())
+    assert out["configured"] is False and out["repositories"] == []  # nosec B101
+
+
+def test_list_repositories_paginates_and_skips_suspended(monkeypatch, app_env):
+    monkeypatch.setenv("GITHUB_APP_SLUG", "my-agent")
+    page1 = [_repo(i) for i in range(100)]
+    routes = {
+        ("GET", f"{API}/app/installations?per_page=100"): FakeResp(200, [
+            {"id": 7, "account": {"login": "octo"}},
+            {"id": 8, "account": {"login": "gone"}, "suspended_at": "2026-01-01T00:00:00Z"},
+        ]),
+        ("POST", f"{API}/app/installations/7/access_tokens"): FakeResp(201, {"token": "ghs_x", "expires_at": "2099-01-01T00:00:00Z"}),
+        ("GET", f"{API}/installation/repositories?per_page=100&page=1"): FakeResp(200, {"repositories": page1}),
+        ("GET", f"{API}/installation/repositories?per_page=100&page=2"): FakeResp(200, {"repositories": [_repo(100, True)]}),
+    }
+    calls = install_fake(monkeypatch, routes)
+    out = asyncio.run(github_app.list_repositories())
+    assert out["configured"] is True  # nosec B101
+    assert out["install_url"] == "https://github.com/apps/my-agent/installations/new"  # nosec B101
+    assert len(out["repositories"]) == 101  # nosec B101
+    assert any(r["full_name"] == "octo/r100" and r["private"] for r in out["repositories"])  # nosec B101
+    assert out["repositories"][0]["installation_id"] == 7  # nosec B101
+    assert out["problems"] == ["installation on gone is suspended"]  # nosec B101
+    # Installation token, not the App JWT, is used for the per-installation listing.
+    repo_calls = [c for c in calls if "/installation/repositories" in c[1]]
+    assert all(c[2]["Authorization"] == "Bearer ghs_x" for c in repo_calls)  # nosec B101
+    assert github_app.cached_installation("octo/r5") == 7  # nosec B101
+
+
+def test_list_repositories_reports_listing_failure(monkeypatch, app_env):
+    monkeypatch.setenv("GITHUB_APP_SLUG", "my-agent")
+    routes = {("GET", f"{API}/app/installations?per_page=100"): FakeResp(401, {})}
+    install_fake(monkeypatch, routes)
+    out = asyncio.run(github_app.list_repositories())
+    assert out["repositories"] == [] and "HTTP 401" in out["problems"][0]  # nosec B101

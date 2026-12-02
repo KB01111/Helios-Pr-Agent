@@ -1,0 +1,4 @@
+# Copy to .dev.vars for local `npm run dev` (never commit .dev.vars).
+BACKEND_URL=http://localhost:8000
+BACKEND_API_TOKEN=
+ALLOWED_USER_IDS=

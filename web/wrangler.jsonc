@@ -1,0 +1,27 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "pr-agent-dashboard",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-11-01",
+  "assets": {
+    "not_found_handling": "single-page-application",
+    // Only the API runs the Worker; everything else is a static asset.
+    "run_worker_first": ["/api/*"]
+  },
+  "observability": { "enabled": true },
+  "vars": {
+    // Public https:// base URL of the FastAPI backend (no trailing slash).
+    "BACKEND_URL": "https://helios-pr-agent.fastapicloud.dev",
+    "BACKUP_BACKEND_URL": "https://pr-agent-backup.kbhelios.dpdns.org",
+    // Clerk publishable key (public). The Worker derives the JWKS URL from it.
+    "CLERK_PUBLISHABLE_KEY": "pk_test_ZXBpYy1ibG93ZmlzaC0yMDk3LmNsZXJrLmFjY291bnRzLmRldiQ",
+    // Who may use the dashboard: Clerk user ids (user_...) and/or org ids (org_...), comma-separated.
+    // Empty = nobody. Sign in once; the dashboard shows your user id to paste here.
+    "ALLOWED_USER_IDS": "user_3Mse95VK0e9TsMvw6Uwt4qlSS9v",
+    "ALLOWED_ORG_IDS": "",
+    // Extra origins allowed as the token's `azp` (the Worker's own origin is always allowed).
+    "AUTHORIZED_PARTIES": ""
+  }
+  // Secrets (never in this file):
+  //   npx wrangler secret put BACKEND_API_TOKEN   # same value as the backend's BACKEND_API_TOKEN
+}
