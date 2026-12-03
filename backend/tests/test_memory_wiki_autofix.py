@@ -184,7 +184,7 @@ def test_hygiene_contradictions_duplicates_merge_and_decay():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_wiki_strict_opt_in_and_indexing():
     repo = "acme/platform"
 
@@ -288,7 +288,7 @@ def test_apply_line_suggestion_and_text_edits():
     assert unchanged == dup
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_autofix_preview_stacked_push_and_fork_guard():
     repo = "acme/app"
     pr_num = 42
