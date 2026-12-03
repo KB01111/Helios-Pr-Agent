@@ -68,6 +68,8 @@ import {
   type MemoryList,
   type RepoConfig,
   type RepoPull,
+  type WikiIndex,
+  type WikiState,
 } from "@/lib/api";
 import { navigate, useSearchParam } from "@/lib/router";
 
@@ -152,59 +154,6 @@ interface AutoMaintenanceSettings {
   syncPolicyChanges: boolean;
   cadence: "every_merge" | "daily" | "weekly";
   ignoredPaths: string;
-}
-
-// Everything is opt-in: a repo gets no automated wiki behaviour until someone turns it on.
-const DEFAULT_MAINTENANCE_SETTINGS: AutoMaintenanceSettings = {
-  autoUpdateOnMerge: false,
-  driftAlerts: false,
-  syncPolicyChanges: false,
-  cadence: "every_merge",
-  ignoredPaths: "dist/**, build/**, **/*.lock, docs/generated/**",
-};
-
-function loadMaintenanceSettings(repo: string): AutoMaintenanceSettings {
-  try {
-    const raw = localStorage.getItem(`pr-agent.wiki.settings.${repo}`);
-    if (!raw) return DEFAULT_MAINTENANCE_SETTINGS;
-    return { ...DEFAULT_MAINTENANCE_SETTINGS, ...(JSON.parse(raw) as Partial<AutoMaintenanceSettings>) };
-  } catch {
-    return DEFAULT_MAINTENANCE_SETTINGS;
-  }
-}
-
-function saveMaintenanceSettings(repo: string, settings: AutoMaintenanceSettings) {
-  try {
-    localStorage.setItem(`pr-agent.wiki.settings.${repo}`, JSON.stringify(settings));
-  } catch {
-    /* ignore storage errors in private browsing */
-  }
-}
-
-/**
- * The wiki is off for every repository until someone enables it for that repo.
- * There is no default-on and no global switch; the flag is stored per repo.
- */
-function wikiEnabledKey(repo: string): string {
-  return `pr-agent.wiki.enabled.${repo}`;
-}
-
-function isWikiEnabled(repo: string): boolean {
-  try {
-    return localStorage.getItem(wikiEnabledKey(repo)) === "1";
-  } catch {
-    return false;
-  }
-}
-
-function setWikiEnabled(repo: string, enabled: boolean): boolean {
-  try {
-    if (enabled) localStorage.setItem(wikiEnabledKey(repo), "1");
-    else localStorage.removeItem(wikiEnabledKey(repo));
-    return true;
-  } catch {
-    return false; // storage blocked: the flag cannot persist, so do not pretend it did
-  }
 }
 
 function normalizeConfidence(c: number): number {
@@ -296,8 +245,60 @@ function extractModuleKey(glob: string): string | null {
   return parts[0];
 }
 
-function buildModuleGraph(repo: string, items: MemoryEntry[], languages: string[], frameworks: string[]): { nodes: ModuleNode[]; isPreview: boolean } {
+function buildModuleGraph(
+  repo: string,
+  items: MemoryEntry[],
+  languages: string[],
+  frameworks: string[],
+  wikiIndex?: WikiIndex | null,
+): { nodes: ModuleNode[]; isPreview: boolean } {
   const activeItems = items.filter((m) => m.status !== "archived");
+  const repoShort = repo.split("/")[1] || repo;
+  const globalEntries = activeItems.filter((m) => m.scope_globs.some((g) => g === "**" || g === "*" || g === "**/*"));
+
+  // Prefer real indexed repository modules when Repo Wiki has been indexed
+  if (wikiIndex && wikiIndex.modules.length > 0) {
+    const coords: [number, number][] = [
+      [155, 84],
+      [605, 84],
+      [125, 224],
+      [635, 224],
+      [215, 336],
+      [545, 336],
+    ];
+    const topMods = wikiIndex.modules.filter((m) => m.id !== "(root)").slice(0, 6);
+    const langsSummary = wikiIndex.languages.slice(0, 3).map((l) => l.name).join(", ");
+    const nodes: ModuleNode[] = [
+      {
+        id: "__core__",
+        label: repoShort,
+        glob: "**",
+        role: langsSummary ? `${wikiIndex.file_count} files · ${langsSummary}` : `${wikiIndex.file_count} indexed files`,
+        entries: globalEntries.length ? globalEntries : activeItems,
+        kind: "core",
+        x: 380,
+        y: 196,
+        isPreview: false,
+      },
+      ...topMods.map((mod, i) => {
+        const [x, y] = coords[i] ?? [380, 340];
+        const modEntries = activeItems.filter((m) => mod.memory_ids.includes(m.id));
+        return {
+          id: mod.id,
+          label: mod.label,
+          glob: mod.glob,
+          role: `${mod.file_count} files · ${mod.primary_language}${modEntries.length ? ` · ${modEntries.length} rules` : ""}`,
+          entries: modEntries,
+          kind: "module" as const,
+          x,
+          y,
+          isPreview: false,
+        };
+      }),
+    ];
+    return { nodes, isPreview: false };
+  }
+
   const buckets = new Map<string, { globs: Set<string>; entries: MemoryEntry[] }>();
 
   for (const item of activeItems) {
@@ -314,9 +315,6 @@ function buildModuleGraph(repo: string, items: MemoryEntry[], languages: string[
       buckets.set(key, cur);
     }
   }
-
-  const repoShort = repo.split("/")[1] || repo;
-  const globalEntries = activeItems.filter((m) => m.scope_globs.some((g) => g === "**" || g === "*" || g === "**/*"));
 
   if (buckets.size >= 2) {
     const sorted = [...buckets.entries()]
@@ -699,29 +697,154 @@ export default function WikiPage() {
 }
 
 function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | null }) {
-  const toast = useToast();
-  const [enabled, setEnabled] = useState(() => isWikiEnabled(repo));
+  const api = useApi();
+  const { busy, run } = useAction();
+  const wikiQ = useQuery<WikiState>(() => api.wiki(repo), [repo]);
+
+  const [autoUpdateOnMerge, setAutoUpdateOnMerge] = useState(false);
+  const [ignoredPathsInput, setIgnoredPathsInput] = useState(
+    "dist/**, build/**, node_modules/**, .venv/**, target/**, **/*.lock, docs/generated/**",
+  );
+
+  if (wikiQ.loading && !wikiQ.data) {
+    return <Spinner label={`Checking Repo Wiki status for ${repo}…`} />;
+  }
+  if (wikiQ.error) {
+    return <ErrorBox error={wikiQ.error} onRetry={wikiQ.reload} />;
+  }
+
+  const wikiState = wikiQ.data!;
+  const enabled = wikiState.settings.enabled;
+
+  const enableWiki = async (indexImmediately: boolean) => {
+    const ignored_paths = ignoredPathsInput
+      .split(/[,\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const saved = await run(
+      indexImmediately ? "enable-and-index" : "enable",
+      async () => {
+        await api.saveWikiSettings(repo, {
+          enabled: true,
+          auto_update_on_merge: autoUpdateOnMerge,
+          ignored_paths,
+        });
+        if (indexImmediately) {
+          await api.indexWiki(repo, true);
+        }
+        return true;
+      },
+      indexImmediately
+        ? `Enabled Repo Wiki and indexed ${repo}`
+        : `Enabled Repo Wiki for ${repo}`,
+    );
+    if (saved) await wikiQ.reload();
+  };
 
   if (!enabled) {
     return (
-      <Card>
-        <Empty
-          title={`Repo Wiki is off for ${repo}`}
-          icon={<BookOpen />}
-          action={
-            <Button
-              onClick={() => {
-                if (setWikiEnabled(repo, true)) setEnabled(true);
-                else toast("Could not save this setting: browser storage is blocked");
-              }}
-            >
-              <BookOpen /> Enable Repo Wiki for this repository
-            </Button>
-          }
-        >
-          The wiki is opt-in per repository. Nothing is loaded, indexed, or synced for <code>{repo}</code> until you
-          enable it here.
-        </Empty>
+      <Card className="overflow-hidden">
+        <div className="border-b border-border/80 bg-surface-subtle/50 px-6 py-5">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="flex items-start gap-3.5">
+              <div className="flex size-11 shrink-0 items-center justify-center rounded-xl border border-primary/25 bg-primary/10 text-primary">
+                <BookOpen className="size-5" />
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-base font-semibold tracking-tight text-foreground">
+                    Set up Repo Wiki for <span className="font-mono">{repo}</span>
+                  </h2>
+                  <Badge tone="neutral">Indexing off</Badge>
+                </div>
+                <p className="mt-1 max-w-2xl text-sm leading-relaxed text-muted-foreground">
+                  Repo Wiki is strictly opt-in per repository. Nothing is fetched, indexed, or synced for{" "}
+                  <code className="font-mono">{repo}</code> until you manually enable it below.
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="grid gap-5 p-6 lg:grid-cols-[minmax(0,1fr)_22rem]">
+          <div className="grid gap-4">
+            <div className="grid gap-2.5 sm:grid-cols-3">
+              {[
+                {
+                  title: "Codebase tree & modules",
+                  desc: "Scans the default branch tree to map real modules, languages, and entrypoints.",
+                },
+                {
+                  title: "Manifests & commands",
+                  desc: "Reads README, CONTRIBUTING, package.json, pyproject.toml, and Cargo.toml.",
+                },
+                {
+                  title: "Grounded Wiki Q&A",
+                  desc: "Answers architecture and convention questions grounded in indexed modules & memory.",
+                },
+              ].map((item) => (
+                <div key={item.title} className="rounded-xl border border-border/80 bg-surface-subtle/40 p-3.5">
+                  <div className="text-xs font-semibold text-foreground">{item.title}</div>
+                  <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{item.desc}</p>
+                </div>
+              ))}
+            </div>
+
+            <Field label="Ignored paths" hint="Comma-separated globs excluded from repository indexing.">
+              <Input
+                value={ignoredPathsInput}
+                onChange={(e) => setIgnoredPathsInput(e.target.value)}
+                className="font-mono text-xs"
+              />
+            </Field>
+
+            <label className="flex items-center justify-between gap-3 rounded-lg border border-border/80 bg-surface-subtle/50 px-3.5 py-3 text-sm">
+              <div>
+                <div className="font-medium text-foreground">Auto-refresh index when PRs merge</div>
+                <div className="text-xs text-muted-foreground">
+                  Re-index changed modules automatically after a pull request merges into the default branch.
+                </div>
+              </div>
+              <Switch
+                checked={autoUpdateOnMerge}
+                onChange={setAutoUpdateOnMerge}
+                label="Auto-refresh on merge"
+              />
+            </label>
+          </div>
+
+          <div className="flex flex-col justify-between gap-4 rounded-xl border border-border/80 bg-surface-subtle/45 p-5">
+            <div className="grid gap-2">
+              <div className="text-sm font-semibold text-foreground">Ready to enable?</div>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                You can re-index manually, adjust ignored paths, clear the cached index, or disable Repo Wiki for{" "}
+                <code className="font-mono">{repo}</code> at any time.
+              </p>
+              {wikiState.has_index && (
+                <Badge tone="info" className="w-fit">
+                  Previous index cached on backend
+                </Badge>
+              )}
+            </div>
+            <div className="grid gap-2">
+              <Button
+                busy={busy === "enable-and-index"}
+                disabled={busy !== null}
+                onClick={() => void enableWiki(true)}
+              >
+                <Sparkle /> Enable Repo Wiki &amp; Index Now
+              </Button>
+              <Button
+                variant="outline"
+                busy={busy === "enable"}
+                disabled={busy !== null}
+                onClick={() => void enableWiki(false)}
+              >
+                <BookOpen /> Enable only (index later)
+              </Button>
+            </div>
+          </div>
+        </div>
       </Card>
     );
   }
@@ -730,10 +853,15 @@ function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | nul
     <WikiWorkspaceContent
       repo={repo}
       appRepo={appRepo}
-      onDisable={() => {
-        // Only flip the UI once the flag really persisted; otherwise a reload would silently re-enable the wiki.
-        if (setWikiEnabled(repo, false)) setEnabled(false);
-        else toast("Could not save this setting: browser storage is blocked");
+      wikiState={wikiState}
+      onReloadWiki={wikiQ.reload}
+      onDisable={async () => {
+        const ok = await run(
+          "disable-wiki",
+          () => api.saveWikiSettings(repo, { enabled: false }),
+          `Disabled Repo Wiki for ${repo}`,
+        );
+        if (ok) await wikiQ.reload();
       }}
     />
   );
@@ -742,11 +870,15 @@ function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | nul
 function WikiWorkspaceContent({
   repo,
   appRepo,
+  wikiState,
+  onReloadWiki,
   onDisable,
 }: {
   repo: string;
   appRepo: AppRepo | null;
-  onDisable: () => void;
+  wikiState: WikiState;
+  onReloadWiki: () => Promise<void>;
+  onDisable: () => void | Promise<void>;
 }) {
   const api = useApi();
   const toast = useToast();
@@ -756,7 +888,13 @@ function WikiWorkspaceContent({
   const [treeSearch, setTreeSearch] = useState("");
   const [rightRailOpen, setRightRailOpen] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [maintSettings, setMaintSettings] = useState<AutoMaintenanceSettings>(() => loadMaintenanceSettings(repo));
+  const [maintSettings, setMaintSettings] = useState<AutoMaintenanceSettings>(() => ({
+    autoUpdateOnMerge: wikiState.settings.auto_update_on_merge,
+    driftAlerts: wikiState.settings.drift_alerts,
+    syncPolicyChanges: wikiState.settings.sync_policy_changes,
+    cadence: wikiState.settings.cadence,
+    ignoredPaths: wikiState.settings.ignored_paths.join(", "),
+  }));
   const [selectedModuleId, setSelectedModuleId] = useState<string>("__core__");
   const [archView, setArchView] = useState<"graph" | "directory">("graph");
   const [includeDismissed, setIncludeDismissed] = useState(false);
@@ -767,10 +905,33 @@ function WikiWorkspaceContent({
   const [qaHistory, setQaHistory] = useState<QaAnswer[]>([]);
 
   useEffect(() => {
-    setMaintSettings(loadMaintenanceSettings(repo));
+    setMaintSettings({
+      autoUpdateOnMerge: wikiState.settings.auto_update_on_merge,
+      driftAlerts: wikiState.settings.drift_alerts,
+      syncPolicyChanges: wikiState.settings.sync_policy_changes,
+      cadence: wikiState.settings.cadence,
+      ignoredPaths: wikiState.settings.ignored_paths.join(", "),
+    });
+  }, [wikiState.settings]);
+
+  useEffect(() => {
     setSelectedModuleId("__core__");
     setQaHistory([]);
   }, [repo]);
+
+  const wikiIndex = wikiState.index;
+
+  const runIndex = async (force = true) => {
+    const out = await run("index", () => api.indexWiki(repo, force));
+    if (out) {
+      toast(
+        out.index.unchanged
+          ? `Wiki index is already up to date (${out.index.file_count} files)`
+          : `Indexed ${out.index.file_count} files across ${out.index.module_count} modules`,
+      );
+      await onReloadWiki();
+    }
+  };
 
   const q = useQuery<WikiDataBundle>(async () => {
     const [memRes, mdRes, cfgRes, anaRes, pullsRes] = await Promise.allSettled([
@@ -825,8 +986,8 @@ function WikiWorkspaceContent({
   const openPulls = useMemo(() => bundle.pulls.filter((p) => p.state === "open"), [bundle.pulls]);
 
   const moduleGraph = useMemo(
-    () => buildModuleGraph(repo, items, languages, frameworks),
-    [repo, items, languages, frameworks],
+    () => buildModuleGraph(repo, items, languages, frameworks, wikiIndex),
+    [repo, items, languages, frameworks, wikiIndex],
   );
 
   const selectedModule =
@@ -931,12 +1092,32 @@ function WikiWorkspaceContent({
     ];
   }, [items]);
 
-  const submitQuestion = (promptText?: string) => {
+  const submitQuestion = async (promptText?: string) => {
     const text = (promptText ?? qaInput).trim();
     if (!text) return;
-    const ans = answerWikiQuestion(text, repo, bundle);
-    setQaHistory((prev) => [ans, ...prev].slice(0, 6));
     if (!promptText) setQaInput("");
+    try {
+      const res = await run("ask", () => api.askWiki(repo, text));
+      if (res) {
+        const ans: QaAnswer = {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          question: text,
+          summary: res.answer,
+          matches: res.references.map((r) => ({
+            label: r.label,
+            detail: r.detail,
+            section: (WIKI_SECTIONS.some((s) => s.id === r.section) ? r.section : "overview") as WikiSectionId,
+            badge: r.badge,
+          })),
+        };
+        setQaHistory((prev) => [ans, ...prev].slice(0, 6));
+        return;
+      }
+    } catch {
+      /* fallback to local search */
+    }
+    const fallback = answerWikiQuestion(text, repo, bundle);
+    setQaHistory((prev) => [fallback, ...prev].slice(0, 6));
   };
 
   if (q.loading && !q.data) {
@@ -1135,15 +1316,30 @@ function WikiWorkspaceContent({
                   <p className="mt-1.5 max-w-[68ch] text-sm leading-relaxed text-muted-foreground">{currentMeta.description}</p>
                 </div>
 
-                <Button size="sm" variant="outline" busy={busy === "sync"} onClick={syncRepoFacts} className="hidden lg:inline-flex">
-                  <ArrowsClockwise /> Sync repo facts
-                </Button>
+                <div className="hidden lg:flex items-center gap-2">
+                  <Button size="sm" variant="primary" busy={busy === "index"} onClick={() => void runIndex(true)}>
+                    <Sparkle /> {wikiIndex ? "Re-index repo" : "Index repository"}
+                  </Button>
+                  <Button size="sm" variant="outline" busy={busy === "sync"} onClick={syncRepoFacts}>
+                    <ArrowsClockwise /> Sync facts
+                  </Button>
+                </div>
               </div>
 
               {/* Grounding provenance bar */}
               <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-border/70 pt-3.5 text-xs">
-                <StatusPill tone={activeItems.length > 0 ? "success" : "neutral"}>
-                  Grounded in {activeItems.length} active fact{activeItems.length === 1 ? "" : "s"}
+                {wikiIndex ? (
+                  <StatusPill tone="success">
+                    Indexed {wikiIndex.file_count} files · {wikiIndex.module_count} modules
+                    {wikiIndex.indexed_sha ? ` (${wikiIndex.indexed_sha.slice(0, 7)})` : ""}
+                  </StatusPill>
+                ) : (
+                  <StatusPill tone="warning">
+                    Not indexed yet — click Index repository
+                  </StatusPill>
+                )}
+                <StatusPill tone={activeItems.length > 0 ? "info" : "neutral"}>
+                  {activeItems.length} active fact{activeItems.length === 1 ? "" : "s"}
                   {pendingItems.length > 0 ? ` (+${pendingItems.length} pending)` : ""}
                 </StatusPill>
                 {bundle.config && (
@@ -1151,12 +1347,14 @@ function WikiWorkspaceContent({
                     {bundle.config.source === "repo" ? ".pragent.yaml active" : "Default policy"}
                   </Badge>
                 )}
-                {profile?.bootstrapped_at && (
+                {wikiIndex?.indexed_at && (
                   <Badge tone="neutral">
-                    <Clock className="size-3" /> Synced {relTime(profile.bootstrapped_at)}
+                    <Clock className="size-3" /> Indexed {relTime(wikiIndex.indexed_at)}
                   </Badge>
                 )}
-                <FeaturePreviewBadge label="Auto-sync on merge: Preview" tone="info" />
+                <Badge tone={wikiState.settings.auto_update_on_merge ? "success" : "neutral"}>
+                  Auto-sync on merge: {wikiState.settings.auto_update_on_merge ? "On" : "Off"}
+                </Badge>
               </div>
             </div>
           </Card>
@@ -1182,12 +1380,18 @@ function WikiWorkspaceContent({
               >
                 <div id="wiki-overview-summary" className="grid gap-5 sm:grid-cols-2">
                   <div className="space-y-3">
-                    <p className="max-w-[64ch] text-sm leading-relaxed text-foreground/90">
-                      <span className="font-mono font-medium">{repo}</span>{" "}
-                      {languages.length
-                        ? `is indexed primarily as a ${languages.join(", ")} codebase${frameworks.length ? ` built with ${frameworks.join(", ")}` : ""}.`
-                        : "is connected to PR Agent. Run Sync repo facts to extract languages, frameworks, and architectural conventions from repository docs."}
-                    </p>
+                    {wikiIndex?.pages?.overview?.summary ? (
+                      <div className="max-w-[64ch] whitespace-pre-line text-sm leading-relaxed text-foreground/90">
+                        {wikiIndex.pages.overview.summary}
+                      </div>
+                    ) : (
+                      <p className="max-w-[64ch] text-sm leading-relaxed text-foreground/90">
+                        <span className="font-mono font-medium">{repo}</span>{" "}
+                        {languages.length
+                          ? `is indexed primarily as a ${languages.join(", ")} codebase${frameworks.length ? ` built with ${frameworks.join(", ")}` : ""}.`
+                          : "has Repo Wiki enabled. Click Index repository to scan the file tree, detect modules, and generate an overview."}
+                      </p>
+                    )}
                     <div className="flex flex-wrap gap-1.5">
                       {appRepo && <Badge tone={appRepo.private ? "neutral" : "info"}>{appRepo.private ? "Private repo" : "Public repo"}</Badge>}
                       {appRepo?.default_branch && <CodeChip icon={<GitBranch />}>{appRepo.default_branch}</CodeChip>}
@@ -1900,19 +2104,55 @@ function WikiWorkspaceContent({
             />
           </Field>
 
-          <div className="flex justify-end gap-2 border-t border-border/80 pt-3">
-            <Button variant="outline" onClick={() => setSettingsOpen(false)}>
-              Cancel
-            </Button>
-            <Button
-              onClick={() => {
-                saveMaintenanceSettings(repo, maintSettings);
-                toast("Saved preview auto-maintenance settings locally");
-                setSettingsOpen(false);
-              }}
-            >
-              Save preferences
-            </Button>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/80 pt-3">
+            {wikiIndex ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                busy={busy === "clear-idx"}
+                onClick={async () => {
+                  const ok = await run("clear-idx", () => api.clearWikiIndex(repo), "Cleared cached wiki index");
+                  if (ok) await onReloadWiki();
+                }}
+              >
+                Clear cached index
+              </Button>
+            ) : (
+              <span />
+            )}
+            <div className="flex gap-2">
+              <Button variant="outline" onClick={() => setSettingsOpen(false)}>
+                Cancel
+              </Button>
+              <Button
+                busy={busy === "save-wiki-settings"}
+                onClick={async () => {
+                  const ignored_paths = maintSettings.ignoredPaths
+                    .split(/[,\n]+/)
+                    .map((s) => s.trim())
+                    .filter(Boolean);
+                  const saved = await run(
+                    "save-wiki-settings",
+                    () =>
+                      api.saveWikiSettings(repo, {
+                        enabled: true,
+                        auto_update_on_merge: maintSettings.autoUpdateOnMerge,
+                        drift_alerts: maintSettings.driftAlerts,
+                        sync_policy_changes: maintSettings.syncPolicyChanges,
+                        cadence: maintSettings.cadence,
+                        ignored_paths,
+                      }),
+                    "Saved Repo Wiki settings",
+                  );
+                  if (saved) {
+                    await onReloadWiki();
+                    setSettingsOpen(false);
+                  }
+                }}
+              >
+                Save settings
+              </Button>
+            </div>
           </div>
         </div>
       </Dialog>

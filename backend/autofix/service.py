@@ -1,0 +1,778 @@
+"""AI Coding Agent Fix engine ("Fix-It-For-Me").
+
+Generates verified code fixes for PR review findings (or explicit user fix
+instructions) and delivers them safely via:
+- ``preview`` / ``suggest``: returns a verified unified diff without mutating GitHub
+- ``stacked``: creates a fix branch + atomic commit + stacked PR targeting the PR head branch
+- ``push``: creates an atomic commit directly on the PR head branch (same-repo PRs only)
+
+Safety invariants:
+- Never mutates fork PRs (``head.repo.full_name != repo`` is rejected for push/stacked).
+- Never modifies ``.github/workflows/`` or path-traversal targets.
+- LLM edits use exact ``old_text`` -> ``new_text`` replacements verified against
+  the live file at ``head_sha`` so unrelated code is never corrupted.
+"""
+from __future__ import annotations
+
+import base64
+import contextlib
+import difflib
+import logging
+import os
+import uuid
+from collections import defaultdict
+from datetime import datetime, timezone
+from typing import Any
+
+import httpx
+
+try:  # cwd=backend
+    import datamodel as dm
+    import github_app
+    import store
+    from memory import service as memory_service
+    from review.pipeline import extract_json, strip_code_fences
+    from sandboxes.providers_review import (
+        DEFAULT_LLM_MODEL,
+        LLM_PROVIDERS,
+        OPENROUTER_FALLBACK_MODEL,
+        _OPENROUTER_RETRY_STATUSES,
+        _extract_choice_content,
+        llm_chat_request,
+        llm_key_for,
+        resolve_llm_provider,
+    )
+except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo root
+    from backend import datamodel as dm  # type: ignore[no-redef]
+    from backend import github_app  # type: ignore[no-redef]
+    from backend import store  # type: ignore[no-redef]
+    from backend.memory import service as memory_service  # type: ignore[no-redef]
+    from backend.review.pipeline import extract_json, strip_code_fences  # type: ignore[no-redef]
+    from backend.sandboxes.providers_review import (  # type: ignore[no-redef]
+        DEFAULT_LLM_MODEL,
+        LLM_PROVIDERS,
+        OPENROUTER_FALLBACK_MODEL,
+        _OPENROUTER_RETRY_STATUSES,
+        _extract_choice_content,
+        llm_chat_request,
+        llm_key_for,
+        resolve_llm_provider,
+    )
+
+log = logging.getLogger("pr-agent.autofix")
+
+GITHUB_API = "https://api.github.com"
+
+_MAX_FILE_BYTES = 200_000
+_MAX_FILES_PER_FIX = 8
+
+_FIX_SYSTEM_PROMPT = (
+    "You are PR Agent's AI Coding Agent. Given a source file and one or more review findings "
+    "(or a fix instruction), produce minimal, exact, surgical code edits that resolve the issue "
+    "without breaking surrounding logic or style.\n"
+    "Respond ONLY with a valid JSON object of the form:\n"
+    '{"summary": "short 1-sentence explanation of the fix", '
+    '"edits": [{"old_text": "exact verbatim snippet from the file", "new_text": "replacement snippet"}]}\n'
+    "Rules:\n"
+    "- Every `old_text` MUST match the provided file verbatim (including indentation).\n"
+    "- Keep edits minimal and localized to the finding(s).\n"
+    "- Do not add unrelated refactors, comments, or formatting churn.\n"
+    "- If no safe fix can be made, return {\"summary\": \"...\", \"edits\": []}."
+)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _gh_headers(token: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+
+def _is_safe_repo_path(path: str) -> bool:
+    norm = str(path or "").strip().replace("\\", "/").lstrip("/")
+    if not norm or norm.startswith("/") or ".." in norm.split("/"):
+        return False
+    low = norm.lower()
+    if low == ".git" or low.startswith(".git/"):
+        return False
+    if low.startswith(".github/workflows/"):
+        return False
+    return True
+
+
+def apply_line_suggestion(
+    content: str,
+    start_line: int,
+    end_line: int,
+    suggestion_patch: str,
+) -> str | None:
+    """Replace 1-indexed inclusive ``start_line..end_line`` in ``content`` with
+    the cleaned ``suggestion_patch``. Returns updated content or ``None`` if out of bounds."""
+    cleaned = strip_code_fences(suggestion_patch)
+    if cleaned is None:
+        return None
+    # Guard against unified-diff-formatted patches (starting with @@ / --- / +++)
+    first_line = cleaned.splitlines()[0] if cleaned.splitlines() else ""
+    if first_line.startswith(("@@", "--- ", "+++ ", "diff --git ")):
+        return None
+    lines = content.splitlines(keepends=True)
+    n = len(lines)
+    if start_line < 1 or end_line < start_line or end_line > n:
+        return None
+    # Detect dominant line ending
+    eol = "\r\n" if "\r\n" in content else "\n"
+    replacement_lines = [ln + eol for ln in cleaned.split("\n")]
+    # Preserve lack of trailing newline if original file lacked one at end_line
+    if end_line == n and not lines[-1].endswith(("\n", "\r\n")) and replacement_lines:
+        replacement_lines[-1] = replacement_lines[-1].rstrip("\r\n")
+    updated = "".join(lines[: start_line - 1] + replacement_lines + lines[end_line:])
+    return updated if updated != content else None
+
+
+def apply_text_edits(content: str, edits: list[dict[str, Any]]) -> tuple[str, int]:
+    """Apply exact ``old_text`` -> ``new_text`` replacements sequentially.
+    Skips ambiguous (non-unique) or missing ``old_text`` anchors to avoid corrupting files.
+    Returns ``(updated_content, applied_count)``."""
+    updated = content
+    applied = 0
+    for edit in edits or []:
+        if not isinstance(edit, dict):
+            continue
+        old_text = edit.get("old_text")
+        new_text = edit.get("new_text")
+        if not isinstance(old_text, str) or not isinstance(new_text, str) or not old_text:
+            continue
+        count = updated.count(old_text)
+        if count != 1:
+            continue
+        if old_text == new_text:
+            continue
+        updated = updated.replace(old_text, new_text, 1)
+        applied += 1
+    return updated, applied
+
+
+def _unified_diff(path: str, old: str, new: str) -> str:
+    return "".join(
+        difflib.unified_diff(
+            old.splitlines(keepends=True),
+            new.splitlines(keepends=True),
+            fromfile=f"a/{path}",
+            tofile=f"b/{path}",
+            n=3,
+        )
+    )
+
+
+# ---------------------------------------------------------------------------
+# Fix Run persistence
+# ---------------------------------------------------------------------------
+
+
+def list_fix_runs(repo: str, pr_number: int) -> list[dict[str, Any]]:
+    prefix = dm.fix_run_prefix(repo, pr_number)
+    keys = store.rkeys(f"{prefix}*")
+    if not keys:
+        return []
+    runs = [r for r in store.rget_json_many(keys) if isinstance(r, dict) and r.get("id")]
+    runs.sort(key=lambda r: (str(r.get("created_at") or ""), str(r.get("id") or "")), reverse=True)
+    return runs
+
+
+def get_fix_run(repo: str, pr_number: int, run_id: str) -> dict[str, Any] | None:
+    try:
+        key = dm.fix_run_key(repo, pr_number, run_id)
+    except ValueError:
+        return None
+    raw = store.rget_json(key)
+    return raw if isinstance(raw, dict) else None
+
+
+def _save_fix_run(run: dm.FixRun) -> dict[str, Any]:
+    data = run.model_dump()
+    store.rset_json(
+        dm.fix_run_key(run.repo, run.pr_number, run.id),
+        data,
+        ex=dm.FIX_RUN_TTL_S,
+    )
+    return data
+
+
+def _load_open_findings(repo: str, pr_number: int) -> list[tuple[str, dict[str, Any]]]:
+    prefix = f"finding:{repo.lower()}:{int(pr_number)}:"
+    keys = store.rkeys(f"{prefix}*")
+    if not keys:
+        return []
+    out: list[tuple[str, dict[str, Any]]] = []
+    for key, raw in zip(keys, store.rget_json_many(keys)):
+        if not isinstance(raw, dict):
+            continue
+        if raw.get("state", "open") != "open":
+            continue
+        fp = str(raw.get("fingerprint") or key[len(prefix):]).strip()
+        if fp:
+            out.append((fp, dict(raw)))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# LLM Coding Agent edit generation
+# ---------------------------------------------------------------------------
+
+
+async def _generate_llm_edits(
+    repo: str,
+    pr_number: int,
+    file_path: str,
+    file_content: str,
+    findings: list[dict[str, Any]],
+    instruction: str,
+    memories: list[dict[str, Any]],
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> tuple[list[dict[str, Any]], str]:
+    llm_provider = resolve_llm_provider(os.environ.get("LLM_PROVIDER"))
+    llm_key, llm_key_env = llm_key_for(llm_provider)
+    if not llm_key:
+        return [], f"{llm_key_env} not configured for AI fix generation"
+
+    configured_model = os.environ.get("LLM_MODEL", "").strip()
+    if not configured_model or (
+        llm_provider != "openrouter"
+        and (configured_model == DEFAULT_LLM_MODEL or configured_model.startswith("openrouter/"))
+    ):
+        configured_model = LLM_PROVIDERS[llm_provider]["default_model"]
+
+    # Add line numbers for reference while telling model old_text must be raw verbatim code
+    numbered = "\n".join(f"{idx + 1}: {ln}" for idx, ln in enumerate(file_content.splitlines()[:600]))
+    finding_lines: list[str] = []
+    for f in findings:
+        finding_lines.append(
+            f"- [{f.get('severity', 'major')}/{f.get('category', 'bug')}] "
+            f"lines {f.get('start_line')}-{f.get('end_line')}: {f.get('title')}\n"
+            f"  Detail: {f.get('body', '')}"
+            + (f"\n  Suggested patch:\n{f.get('suggestion_patch')}" if f.get("suggestion_patch") else "")
+        )
+    mem_lines = [f"- {m.get('text', '')}" for m in memories[:6]]
+
+    parts = [
+        f"Repository: {repo} (PR #{pr_number})",
+        f"File: {file_path}",
+    ]
+    if finding_lines:
+        parts.append("Findings to fix:\n" + "\n".join(finding_lines))
+    if instruction.strip():
+        parts.append(f"Additional fix instruction:\n{instruction.strip()}")
+    if mem_lines:
+        parts.append("Repository conventions to respect:\n" + "\n".join(mem_lines))
+    parts.append(f"Current file content (with line numbers for reference only; omit line numbers in old_text/new_text):\n```\n{numbered}\n```")
+
+    llm_url, extra_headers, send_model = llm_chat_request(llm_provider, configured_model, repo, pr_number)
+    req_headers = {
+        "Authorization": f"Bearer {llm_key}",
+        "Content-Type": "application/json",
+        **extra_headers,
+    }
+    messages = [
+        {"role": "system", "content": _FIX_SYSTEM_PROMPT},
+        {"role": "user", "content": "\n\n".join(parts)},
+    ]
+
+    client_cm = contextlib.nullcontext(client) if client is not None else httpx.AsyncClient(timeout=90.0)
+    async with client_cm as http:
+        payload: dict[str, Any] = {
+            "model": send_model,
+            "messages": messages,
+            "response_format": {"type": "json_object"},
+        }
+        resp = await http.post(llm_url, headers=req_headers, json=payload)
+        if resp.status_code in (400, 422):
+            payload.pop("response_format", None)
+            resp = await http.post(llm_url, headers=req_headers, json=payload)
+        raw = _extract_choice_content(resp.json()) if resp.status_code == 200 else ""
+        if (
+            llm_provider == "openrouter"
+            and send_model != OPENROUTER_FALLBACK_MODEL
+            and (resp.status_code in _OPENROUTER_RETRY_STATUSES or (resp.status_code == 200 and not raw))
+        ):
+            resp = await http.post(
+                llm_url,
+                headers=req_headers,
+                json={"model": OPENROUTER_FALLBACK_MODEL, "messages": messages},
+            )
+            if resp.status_code == 200:
+                raw = _extract_choice_content(resp.json())
+
+        if resp.status_code != 200 or not raw:
+            return [], f"LLM fix generation failed (HTTP {resp.status_code})"
+
+    parsed = extract_json(raw)
+    if not isinstance(parsed, dict):
+        return [], "LLM returned non-JSON fix output"
+    edits = parsed.get("edits") if isinstance(parsed.get("edits"), list) else []
+    summary = str(parsed.get("summary") or "").strip()
+    return edits, summary
+
+
+# ---------------------------------------------------------------------------
+# GitHub atomic commit & stacked PR helpers
+# ---------------------------------------------------------------------------
+
+
+async def _fetch_file_at_ref(
+    http: httpx.AsyncClient,
+    repo: str,
+    path: str,
+    ref: str,
+    headers: dict[str, str],
+) -> str | None:
+    resp = await http.get(
+        f"{GITHUB_API}/repos/{repo}/contents/{path}",
+        params={"ref": ref},
+        headers=headers,
+    )
+    if resp.status_code != 200:
+        return None
+    data = resp.json()
+    if not isinstance(data, dict) or data.get("encoding") != "base64":
+        return None
+    raw = base64.b64decode(str(data.get("content") or ""), validate=False)
+    if len(raw) > _MAX_FILE_BYTES:
+        return None
+    return raw.decode("utf-8", errors="replace")
+
+
+async def _create_atomic_commit(
+    http: httpx.AsyncClient,
+    repo: str,
+    base_commit_sha: str,
+    updated_files: dict[str, str],
+    message: str,
+    headers: dict[str, str],
+) -> str:
+    """Create an atomic multi-file Git commit on GitHub using the Git Data API."""
+    c_resp = await http.get(f"{GITHUB_API}/repos/{repo}/git/commits/{base_commit_sha}", headers=headers)
+    if c_resp.status_code != 200:
+        raise ValueError(f"Could not read base commit {base_commit_sha[:8]} (HTTP {c_resp.status_code})")
+    base_tree_sha = str(((c_resp.json() or {}).get("tree") or {}).get("sha") or "")
+    if not base_tree_sha:
+        raise ValueError("Base commit has no tree SHA")
+
+    tree_entries: list[dict[str, Any]] = []
+    for path, content in updated_files.items():
+        b_resp = await http.post(
+            f"{GITHUB_API}/repos/{repo}/git/blobs",
+            headers=headers,
+            json={"content": content, "encoding": "utf-8"},
+        )
+        if b_resp.status_code not in (200, 201):
+            raise ValueError(f"Failed to create blob for {path} (HTTP {b_resp.status_code})")
+        blob_sha = str((b_resp.json() or {}).get("sha") or "")
+        tree_entries.append({
+            "path": path,
+            "mode": "100644",
+            "type": "blob",
+            "sha": blob_sha,
+        })
+
+    t_resp = await http.post(
+        f"{GITHUB_API}/repos/{repo}/git/trees",
+        headers=headers,
+        json={"base_tree": base_tree_sha, "tree": tree_entries},
+    )
+    if t_resp.status_code not in (200, 201):
+        raise ValueError(f"Failed to create git tree (HTTP {t_resp.status_code})")
+    new_tree_sha = str((t_resp.json() or {}).get("sha") or "")
+
+    nc_resp = await http.post(
+        f"{GITHUB_API}/repos/{repo}/git/commits",
+        headers=headers,
+        json={
+            "message": message,
+            "tree": new_tree_sha,
+            "parents": [base_commit_sha],
+        },
+    )
+    if nc_resp.status_code not in (200, 201):
+        raise ValueError(f"Failed to create git commit (HTTP {nc_resp.status_code})")
+    new_commit_sha = str((nc_resp.json() or {}).get("sha") or "")
+    if not new_commit_sha:
+        raise ValueError("GitHub returned empty commit SHA")
+    return new_commit_sha
+
+
+# ---------------------------------------------------------------------------
+# Main entrypoint
+# ---------------------------------------------------------------------------
+
+
+async def run_pr_fix(
+    repo: str,
+    pr_number: int,
+    *,
+    fingerprints: list[str] | None = None,
+    scope: str = "single",
+    instruction: str = "",
+    mode: dm.FixMode = "preview",
+    author: str | None = None,
+    token: str | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> dict[str, Any]:
+    """Run the AI Coding Agent to fix finding(s) on ``repo`` PR ``pr_number``.
+
+    ``scope`` can be:
+    - ``"single"`` (uses ``fingerprints``)
+    - ``"all-critical"`` (all open critical findings)
+    - ``"all-major"`` (all open critical + major findings)
+    - ``"all"`` (all open findings)
+    - ``"instruction"`` (custom instruction targeting ``fingerprints`` or PR files)
+    """
+    dm.wiki_settings_key(repo)  # validates repo
+    pr_num = int(pr_number)
+    if pr_num <= 0:
+        raise ValueError("invalid pr_number")
+
+    run_id = f"fix_{uuid.uuid4().hex[:10]}"
+    now_iso = _now_iso()
+
+    if token is None:
+        token, _ = await github_app.token_for_repo(repo)
+    if not token:
+        run = dm.FixRun(
+            id=run_id,
+            repo=repo,
+            pr_number=pr_num,
+            mode=mode,
+            status="failed",
+            target=scope,
+            error="No GitHub token configured for this repository.",
+            author=author,
+            created_at=now_iso,
+        )
+        return _save_fix_run(run)
+
+    # 1. Select target findings
+    open_findings = _load_open_findings(repo, pr_num)
+    fp_set = {f.strip().lower() for f in (fingerprints or []) if f and f.strip()}
+
+    selected: list[tuple[str, dict[str, Any]]] = []
+    if fp_set:
+        for fp, item in open_findings:
+            fp_l = fp.lower()
+            if fp_l in fp_set or any(fp_l.startswith(tok) for tok in fp_set):
+                selected.append((fp, item))
+    elif scope == "all-critical":
+        selected = [(fp, item) for fp, item in open_findings if item.get("severity") == "critical"]
+    elif scope == "all-major":
+        selected = [(fp, item) for fp, item in open_findings if item.get("severity") in ("critical", "major")]
+    elif scope == "all":
+        selected = list(open_findings)
+
+    if not selected and not instruction.strip():
+        run = dm.FixRun(
+            id=run_id,
+            repo=repo,
+            pr_number=pr_num,
+            mode=mode,
+            status="no_changes",
+            target=scope,
+            summary="No matching open findings to fix on this PR.",
+            author=author,
+            created_at=now_iso,
+        )
+        return _save_fix_run(run)
+
+    headers = _gh_headers(token)
+    client_cm = contextlib.nullcontext(client) if client is not None else httpx.AsyncClient(timeout=60.0)
+    async with client_cm as http:
+        # 2. Fetch PR metadata & enforce fork safety
+        pr_resp = await http.get(f"{GITHUB_API}/repos/{repo}/pulls/{pr_num}", headers=headers)
+        if pr_resp.status_code != 200:
+            run = dm.FixRun(
+                id=run_id,
+                repo=repo,
+                pr_number=pr_num,
+                mode=mode,
+                status="failed",
+                target=scope,
+                finding_fingerprints=[fp for fp, _ in selected],
+                error=f"Failed to read PR #{pr_num} metadata (HTTP {pr_resp.status_code})",
+                author=author,
+                created_at=now_iso,
+            )
+            return _save_fix_run(run)
+
+        pr_meta = pr_resp.json() if isinstance(pr_resp.json(), dict) else {}
+        head = pr_meta.get("head") if isinstance(pr_meta.get("head"), dict) else {}
+        head_sha = str(head.get("sha") or "")
+        head_ref = str(head.get("ref") or "")
+        head_repo_full = str(((head.get("repo") or {}) if isinstance(head.get("repo"), dict) else {}).get("full_name") or "")
+        is_fork = bool(head_repo_full) and head_repo_full.lower() != repo.lower()
+
+        if is_fork and mode in ("push", "stacked"):
+            run = dm.FixRun(
+                id=run_id,
+                repo=repo,
+                pr_number=pr_num,
+                mode=mode,
+                status="failed",
+                target=scope,
+                finding_fingerprints=[fp for fp, _ in selected],
+                error="Autofix push/stacked PR is disabled for fork PRs for security reasons. Use preview mode instead.",
+                author=author,
+                created_at=now_iso,
+            )
+            return _save_fix_run(run)
+
+        # Group selected findings by file
+        by_file: dict[str, list[tuple[str, dict[str, Any]]]] = defaultdict(list)
+        for fp, item in selected:
+            fpath = str(item.get("file") or item.get("path") or "").strip().replace("\\", "/").lstrip("/")
+            if fpath and _is_safe_repo_path(fpath):
+                by_file[fpath].append((fp, item))
+
+        # If custom instruction with no findings, look up changed PR files
+        if not by_file and instruction.strip():
+            files_resp = await http.get(f"{GITHUB_API}/repos/{repo}/pulls/{pr_num}/files", headers=headers)
+            if files_resp.status_code == 200 and isinstance(files_resp.json(), list):
+                for fobj in files_resp.json()[:3]:
+                    fname = str((fobj or {}).get("filename") or "").strip()
+                    if fname and _is_safe_repo_path(fname):
+                        by_file[fname] = []
+
+        if not by_file:
+            run = dm.FixRun(
+                id=run_id,
+                repo=repo,
+                pr_number=pr_num,
+                mode=mode,
+                status="no_changes",
+                target=scope,
+                finding_fingerprints=[fp for fp, _ in selected],
+                summary="No safe editable files matched the target findings.",
+                author=author,
+                created_at=now_iso,
+            )
+            return _save_fix_run(run)
+
+        # 3. Generate verified file updates
+        updated_files: dict[str, str] = {}
+        diff_chunks: list[str] = []
+        summaries: list[str] = []
+        fixed_fps: list[str] = []
+        errors: list[str] = []
+
+        for file_path, file_findings in list(by_file.items())[:_MAX_FILES_PER_FIX]:
+            original = await _fetch_file_at_ref(http, repo, file_path, head_sha, headers)
+            if original is None:
+                errors.append(f"Could not fetch {file_path} at {head_sha[:8]}")
+                continue
+
+            current_content = original
+            applied_here = False
+            needs_llm: list[tuple[str, dict[str, Any]]] = []
+
+            # Sort findings bottom-to-top so line-number suggestions don't shift earlier lines
+            ordered = sorted(
+                file_findings,
+                key=lambda pair: int(pair[1].get("start_line") or 0),
+                reverse=True,
+            )
+            for fp, fitem in ordered:
+                sugg = fitem.get("suggestion_patch")
+                s_line = int(fitem.get("start_line") or 0)
+                e_line = int(fitem.get("end_line") or s_line)
+                if sugg and s_line >= 1 and not instruction.strip():
+                    patched = apply_line_suggestion(current_content, s_line, e_line, str(sugg))
+                    if patched is not None:
+                        current_content = patched
+                        applied_here = True
+                        fixed_fps.append(fp)
+                        summaries.append(f"Applied suggestion for `{fitem.get('title', fp[:8])}` in `{file_path}`")
+                        continue
+                needs_llm.append((fp, fitem))
+
+            if needs_llm or (not ordered and instruction.strip()):
+                retrieved = memory_service.retrieve_for_diff(repo, [file_path], current_content[:4000], max_chars=1500)
+                edits, llm_summary = await _generate_llm_edits(
+                    repo,
+                    pr_num,
+                    file_path,
+                    current_content,
+                    [f for _, f in needs_llm],
+                    instruction,
+                    retrieved.get("rules") or [],
+                    client=http,
+                )
+                if edits:
+                    patched, count = apply_text_edits(current_content, edits)
+                    if count > 0 and patched != current_content:
+                        current_content = patched
+                        applied_here = True
+                        fixed_fps.extend(fp for fp, _ in needs_llm)
+                        if llm_summary:
+                            summaries.append(llm_summary)
+                    else:
+                        errors.append(f"Generated edits for {file_path} did not match verbatim file content")
+                elif llm_summary:
+                    errors.append(f"{file_path}: {llm_summary}")
+
+            if applied_here and current_content != original:
+                updated_files[file_path] = current_content
+                diff_chunks.append(_unified_diff(file_path, original, current_content))
+
+        if not updated_files:
+            run = dm.FixRun(
+                id=run_id,
+                repo=repo,
+                pr_number=pr_num,
+                mode=mode,
+                status="no_changes" if not errors else "failed",
+                target=scope,
+                finding_fingerprints=[fp for fp, _ in selected],
+                summary="No verifiable code changes could be generated.",
+                error="; ".join(errors)[:500] if errors else None,
+                author=author,
+                created_at=now_iso,
+            )
+            return _save_fix_run(run)
+
+        full_diff = "\n".join(diff_chunks)[:32000]
+        summary_text = "; ".join(summaries[:4]) or f"AI fix for {len(updated_files)} file(s)"
+
+        # 4. Preview / suggest mode returns without mutating GitHub
+        if mode in ("preview", "suggest"):
+            run = dm.FixRun(
+                id=run_id,
+                repo=repo,
+                pr_number=pr_num,
+                mode=mode,
+                status="preview",
+                target=scope,
+                finding_fingerprints=fixed_fps or [fp for fp, _ in selected],
+                files_changed=sorted(updated_files.keys()),
+                summary=summary_text[:2000],
+                diff=full_diff,
+                author=author,
+                created_at=now_iso,
+            )
+            return _save_fix_run(run)
+
+        # 5. Deliver via atomic commit (push or stacked PR)
+        commit_msg = (
+            f"fix(pr-agent): {summary_text[:72]}\n\n"
+            f"Automated AI coding agent fix for PR #{pr_num} (run {run_id})."
+        )
+        try:
+            new_commit_sha = await _create_atomic_commit(
+                http, repo, head_sha, updated_files, commit_msg, headers
+            )
+            created_branch: str | None = None
+            created_pr_url: str | None = None
+            created_pr_number: int | None = None
+
+            if mode == "push":
+                ref_resp = await http.patch(
+                    f"{GITHUB_API}/repos/{repo}/git/refs/heads/{head_ref}",
+                    headers=headers,
+                    json={"sha": new_commit_sha, "force": False},
+                )
+                if ref_resp.status_code not in (200, 201):
+                    raise ValueError(
+                        f"Failed to push fix commit to branch `{head_ref}` (HTTP {ref_resp.status_code}). "
+                        "Ensure the GitHub App has `contents: write` permission."
+                    )
+                created_branch = head_ref
+            elif mode == "stacked":
+                created_branch = f"pr-agent/fix-pr-{pr_num}-{uuid.uuid4().hex[:6]}"
+                ref_resp = await http.post(
+                    f"{GITHUB_API}/repos/{repo}/git/refs",
+                    headers=headers,
+                    json={"ref": f"refs/heads/{created_branch}", "sha": new_commit_sha},
+                )
+                if ref_resp.status_code not in (200, 201):
+                    raise ValueError(
+                        f"Failed to create stacked branch `{created_branch}` (HTTP {ref_resp.status_code}). "
+                        "Ensure the GitHub App has `contents: write` permission."
+                    )
+                pr_body = (
+                    f"### AI Coding Agent Fix for #{pr_num}\n\n"
+                    f"{summary_text}\n\n"
+                    f"**Files updated:** {', '.join(f'`{f}`' for f in sorted(updated_files.keys()))}\n"
+                    f"**Fix run:** `{run_id}`"
+                )
+                open_resp = await http.post(
+                    f"{GITHUB_API}/repos/{repo}/pulls",
+                    headers=headers,
+                    json={
+                        "title": f"fix: AI agent fix for PR #{pr_num}",
+                        "head": created_branch,
+                        "base": head_ref,
+                        "body": pr_body,
+                    },
+                )
+                if open_resp.status_code not in (200, 201):
+                    raise ValueError(f"Branch created, but opening stacked PR failed (HTTP {open_resp.status_code})")
+                opened = open_resp.json() if isinstance(open_resp.json(), dict) else {}
+                created_pr_url = str(opened.get("html_url") or "") or None
+                created_pr_number = int(opened["number"]) if opened.get("number") else None
+        except Exception as exc:
+            run = dm.FixRun(
+                id=run_id,
+                repo=repo,
+                pr_number=pr_num,
+                mode=mode,
+                status="failed",
+                target=scope,
+                finding_fingerprints=fixed_fps or [fp for fp, _ in selected],
+                files_changed=sorted(updated_files.keys()),
+                summary=summary_text[:2000],
+                diff=full_diff,
+                error=str(exc)[:500],
+                author=author,
+                created_at=now_iso,
+            )
+            return _save_fix_run(run)
+
+        # 6. Mark fixed findings as resolved & dirty readiness
+        for fp in set(fixed_fps):
+            if not dm._FINGERPRINT_RE.fullmatch(fp):
+                continue
+            fkey = dm.finding_key(repo, pr_num, fp)
+            existing_f = store.rget_json(fkey)
+            if isinstance(existing_f, dict):
+                existing_f["state"] = "resolved"
+                existing_f["resolved_at"] = now_iso
+                existing_f["resolved_by"] = author or "pr-agent-autofix"
+                existing_f["fix_run_id"] = run_id
+                existing_f["fix_commit_sha"] = new_commit_sha
+                if created_pr_url:
+                    existing_f["fix_pr_url"] = created_pr_url
+                store.rset_json(fkey, existing_f, ex=dm.FINDING_TTL_S)
+
+        store.rset(dm.dirty_key(repo, pr_num), f"{now_iso}:{run_id}", ex=dm.DIRTY_TTL_S)
+
+        run = dm.FixRun(
+            id=run_id,
+            repo=repo,
+            pr_number=pr_num,
+            mode=mode,
+            status="completed",
+            target=scope,
+            finding_fingerprints=list(set(fixed_fps)),
+            files_changed=sorted(updated_files.keys()),
+            summary=summary_text[:2000],
+            diff=full_diff,
+            branch=created_branch,
+            commit_sha=new_commit_sha,
+            pr_url=created_pr_url,
+            pr_number_created=created_pr_number,
+            author=author,
+            created_at=now_iso,
+        )
+        return _save_fix_run(run)

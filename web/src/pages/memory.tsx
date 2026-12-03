@@ -38,7 +38,6 @@ import {
   Dialog,
   Empty,
   ErrorBox,
-  FeaturePreviewBadge,
   Field,
   FilterBar,
   Input,
@@ -58,7 +57,16 @@ import {
   useAction,
   useToast,
 } from "@/components/ui";
-import { isValidRepo, useApi, useQuery, type Analytics, type MemoryEntry, type MemoryList } from "@/lib/api";
+import {
+  isValidRepo,
+  useApi,
+  useQuery,
+  type Analytics,
+  type MemoryEntry,
+  type MemoryHygieneReport,
+  type MemoryList,
+  type MemoryRecallResult,
+} from "@/lib/api";
 import { navigate, useSearchParam } from "@/lib/router";
 
 const KIND_LABEL: Record<MemoryEntry["kind"], string> = {
@@ -91,47 +99,6 @@ function confidenceTone(pct: number): "success" | "info" | "warning" | "neutral"
   return "neutral";
 }
 
-function globToRegExp(glob: string): RegExp {
-  let g = glob.trim().replace(/\\/g, "/").replace(/^\.?\//, "");
-  if (!g || g === "**" || g === "**/*" || g === "*") return /^.*$/;
-  if (g.endsWith("/")) g = `${g}**`;
-  let out = "^";
-  for (let i = 0; i < g.length; i++) {
-    const ch = g[i];
-    if (ch === "*") {
-      if (g[i + 1] === "*") {
-        if (g[i + 2] === "/") {
-          out += "(?:.*/)?";
-          i += 2;
-        } else {
-          out += ".*";
-          i += 1;
-        }
-      } else {
-        out += "[^/]*";
-      }
-    } else if (ch === "?") {
-      out += "[^/]";
-    } else if (/[.+^${}()|[\]\\]/.test(ch)) {
-      out += `\\${ch}`;
-    } else {
-      out += ch;
-    }
-  }
-  out += "$";
-  return new RegExp(out, "i");
-}
-
-function globMatchesPath(glob: string, filePath: string): boolean {
-  const cleanPath = filePath.trim().replace(/\\/g, "/").replace(/^\.?\//, "");
-  if (!cleanPath) return false;
-  try {
-    return globToRegExp(glob).test(cleanPath);
-  } catch {
-    return false;
-  }
-}
-
 function samplePathFromGlob(glob: string): string {
   const g = glob.trim().replace(/\\/g, "/").replace(/^\.?\//, "");
   if (!g || g === "**" || g === "**/*" || g === "*") return "src/index.ts";
@@ -142,67 +109,6 @@ function samplePathFromGlob(glob: string): string {
     .replace(/\*/g, "sample")
     .replace(/\?/g, "a");
 }
-
-function tokenize(text: string): string[] {
-  return text
-    .toLowerCase()
-    .replace(/[^a-z0-9_./-]+/g, " ")
-    .split(/\s+/)
-    .filter((w) => w.length >= 3 && !["the", "and", "for", "with", "that", "from", "this", "must", "never", "always", "should", "when"].includes(w));
-}
-
-function jaccardSimilarity(a: string[], b: string[]): number {
-  if (!a.length || !b.length) return 0;
-  const sa = new Set(a);
-  const sb = new Set(b);
-  let inter = 0;
-  for (const x of sa) if (sb.has(x)) inter++;
-  const union = sa.size + sb.size - inter;
-  return union > 0 ? inter / union : 0;
-}
-
-const ORG_SHARED_PREVIEW_RULES = [
-  {
-    id: "org-1",
-    kind: "learning" as const,
-    text: "Never log raw JWTs, OAuth tokens, API keys, or unredacted Authorization headers in structured application logs.",
-    scope_globs: ["**/*auth*", "**/middleware/**", "api/**"],
-    confidence: 0.98,
-    blocking: true,
-    enforcement: "Enforced across org",
-    reposCovered: "All connected repos",
-  },
-  {
-    id: "org-2",
-    kind: "learning" as const,
-    text: "All SQL queries and database lookups must use parameterized bindings; string interpolation in queries is disallowed.",
-    scope_globs: ["**/*.sql", "**/db/**", "**/repositories/**"],
-    confidence: 0.96,
-    blocking: true,
-    enforcement: "Enforced across org",
-    reposCovered: "All connected repos",
-  },
-  {
-    id: "org-3",
-    kind: "repo_fact" as const,
-    text: "Public HTTP endpoints must validate request payloads at the boundary and return structured error envelopes with stable error codes.",
-    scope_globs: ["**/routes/**", "**/handlers/**", "**/controllers/**"],
-    confidence: 0.91,
-    blocking: false,
-    enforcement: "Inherited (overridable)",
-    reposCovered: "Backend & API repos",
-  },
-  {
-    id: "org-4",
-    kind: "incident" as const,
-    text: "Webhook consumers must verify HMAC signatures with constant-time comparison before parsing JSON bodies.",
-    scope_globs: ["**/webhook*", "**/hooks/**"],
-    confidence: 0.95,
-    blocking: true,
-    enforcement: "Enforced across org",
-    reposCovered: "All connected repos",
-  },
-];
 
 export default function MemoryPage() {
   const api = useApi();
@@ -281,7 +187,6 @@ export default function MemoryPage() {
                 { value: "org", label: "Org-wide shared memory", icon: <Buildings /> },
               ]}
             />
-            {scope === "org" && <FeaturePreviewBadge label="Org inheritance · Preview" />}
           </div>
         }
       />
@@ -289,7 +194,7 @@ export default function MemoryPage() {
       {q.error ? (
         <ErrorBox error={q.error} onRetry={q.reload} />
       ) : scope === "org" ? (
-        <OrgSharedMemoryPreview currentRepo={current} onSwitchToRepo={() => setScope("repo")} />
+        <OrgSharedMemory currentRepo={current} repos={repos} onSwitchToRepo={() => setScope("repo")} />
       ) : current ? (
         <RepoMemory repo={current} key={current} />
       ) : (
@@ -303,7 +208,52 @@ export default function MemoryPage() {
   );
 }
 
-function OrgSharedMemoryPreview({ currentRepo, onSwitchToRepo }: { currentRepo: string; onSwitchToRepo: () => void }) {
+function OrgSharedMemory({
+  currentRepo,
+  repos,
+  onSwitchToRepo,
+}: {
+  currentRepo: string;
+  repos: string[];
+  onSwitchToRepo: () => void;
+}) {
+  const api = useApi();
+  const { busy, run } = useAction();
+
+  const orgs = useMemo(() => {
+    const s = new Set<string>();
+    for (const r of repos) {
+      const owner = r.split("/")[0];
+      if (owner) s.add(owner);
+    }
+    if (currentRepo) {
+      const owner = currentRepo.split("/")[0];
+      if (owner) s.add(owner);
+    }
+    return [...s].sort();
+  }, [repos, currentRepo]);
+
+  const [selectedOrg, setSelectedOrg] = useState(() => (currentRepo ? currentRepo.split("/")[0] : orgs[0] || ""));
+  const activeOrg = selectedOrg || orgs[0] || "";
+
+  const [text, setText] = useState("");
+  const [kind, setKind] = useState<MemoryEntry["kind"]>("learning");
+  const [globs, setGlobs] = useState("**");
+  const [blocking, setBlocking] = useState(false);
+
+  const q = useQuery(
+    async () => (activeOrg ? api.orgMemory(activeOrg) : { org: "", items: [] }),
+    [activeOrg],
+  );
+
+  const act = async <T,>(key: string, fn: () => Promise<T>, ok: string) => {
+    const done = (await run(key, fn, ok)) !== undefined;
+    if (done) await q.reload();
+    return done;
+  };
+
+  const items = q.data?.items ?? [];
+
   return (
     <div className="grid gap-5">
       <Card className="flex flex-wrap items-center justify-between gap-4 border-primary/25 p-5">
@@ -314,51 +264,174 @@ function OrgSharedMemoryPreview({ currentRepo, onSwitchToRepo }: { currentRepo: 
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-base font-semibold tracking-tight text-foreground">Org-wide shared memory</h2>
-              <FeaturePreviewBadge label="Preview" />
+              <StatusPill tone="success">Live inheritance</StatusPill>
             </div>
             <p className="mt-1 max-w-2xl text-sm leading-relaxed text-muted-foreground">
-              Define security baselines, compliance policies, and architectural conventions once at the organization level and inherit them automatically
-              across every repository{currentRepo ? ` including ${currentRepo}` : ""}.
+              Rules saved here are automatically inherited during PR reviews for every repository under{" "}
+              <code className="font-mono">{activeOrg || "your organization"}</code>. Repo-specific rules override identical org rules.
             </p>
           </div>
         </div>
-        <Button variant="outline" size="sm" onClick={onSwitchToRepo}>
-          Back to repository memory
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          {orgs.length > 0 && (
+            <Select
+              value={activeOrg}
+              onChange={(e) => setSelectedOrg(e.target.value)}
+              aria-label="Select organization"
+              className="min-w-40"
+            >
+              {orgs.map((o) => (
+                <option key={o} value={o}>
+                  {o}
+                </option>
+              ))}
+            </Select>
+          )}
+          <Button variant="outline" size="sm" onClick={onSwitchToRepo}>
+            Back to repository memory
+          </Button>
+        </div>
       </Card>
 
-      <SectionCard
-        title="Inherited organization standards"
-        description="Illustrative preview of how organization-level rules cascade alongside repository-scoped learnings."
-        icon={<ShieldCheck />}
-        badge={<FeaturePreviewBadge label="Upcoming" tone="info" />}
-        padded={false}
-      >
-        <ul className="divide-y divide-border/70">
-          {ORG_SHARED_PREVIEW_RULES.map((rule) => {
-            const pct = normalizeConfidence(rule.confidence);
-            return (
-              <li key={rule.id} className="grid gap-2.5 px-5 py-4">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <p className="max-w-3xl text-sm leading-relaxed text-foreground">{rule.text}</p>
-                  <Badge tone={rule.blocking ? "accent" : "info"}>{rule.enforcement}</Badge>
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                  <Badge tone={KIND_TONE[rule.kind]}>{KIND_LABEL[rule.kind]}</Badge>
-                  {rule.blocking && <Badge tone="danger">blocking</Badge>}
-                  {rule.scope_globs.map((g) => (
-                    <CodeChip key={g}>{g}</CodeChip>
+      {!activeOrg ? (
+        <Card>
+          <Empty title="No organization detected" icon={<Buildings />}>
+            Connect a repository first so PR Agent knows which GitHub organization or owner namespace to scope shared rules to.
+          </Empty>
+        </Card>
+      ) : q.error ? (
+        <ErrorBox error={q.error} onRetry={q.reload} />
+      ) : (
+        <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_21.5rem]">
+          <SectionCard
+            title={`Shared standards for ${activeOrg}`}
+            description="Active rules cascade into every review and recall simulation across this organization."
+            icon={<ShieldCheck />}
+            badge={<Badge tone="info" className="font-mono tabular-nums">{items.length}</Badge>}
+            padded={false}
+          >
+            {q.loading && !q.data ? (
+              <div className="p-6">
+                <Spinner label={`Loading org rules for ${activeOrg}…`} />
+              </div>
+            ) : !items.length ? (
+              <Empty title={`No org-wide rules for ${activeOrg} yet`} icon={<Buildings />}>
+                Add security baselines, logging standards, or architectural invariants on the right to inherit them across all repositories in{" "}
+                <code>{activeOrg}</code>.
+              </Empty>
+            ) : (
+              <ul className="divide-y divide-border/70">
+                {items.map((rule) => {
+                  const pct = normalizeConfidence(rule.confidence);
+                  return (
+                    <li key={rule.id} className="flex items-start justify-between gap-3 px-5 py-4">
+                      <div className="min-w-0 flex-1 grid gap-2">
+                        <p className="text-sm leading-relaxed text-foreground">{rule.text}</p>
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                          <Badge tone={KIND_TONE[rule.kind] ?? "info"}>{KIND_LABEL[rule.kind] ?? rule.kind}</Badge>
+                          {rule.blocking && <Badge tone="danger">blocking</Badge>}
+                          {rule.status !== "active" && <Badge tone="neutral">{rule.status}</Badge>}
+                          {rule.scope_globs.map((g) => (
+                            <CodeChip key={g}>{g}</CodeChip>
+                          ))}
+                          <Badge tone={confidenceTone(pct)} className="font-mono tabular-nums">
+                            {pct}%
+                          </Badge>
+                          <span className="font-mono text-[11px] text-muted-foreground">{rule.hits} hits</span>
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          title={rule.status === "archived" ? "Restore" : "Archive"}
+                          busy={busy === `org-st:${rule.id}`}
+                          onClick={() =>
+                            act(
+                              `org-st:${rule.id}`,
+                              () => api.patchOrgMemory(activeOrg, rule.id, { status: rule.status === "archived" ? "active" : "archived" }),
+                              rule.status === "archived" ? "Org rule restored" : "Org rule archived",
+                            )
+                          }
+                        >
+                          <Archive />
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          title="Delete org rule"
+                          busy={busy === `org-rm:${rule.id}`}
+                          onClick={() =>
+                            act(`org-rm:${rule.id}`, () => api.deleteOrgMemory(activeOrg, rule.id), "Deleted org rule")
+                          }
+                        >
+                          <Trash />
+                        </Button>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </SectionCard>
+
+          <Card className="h-fit lg:sticky lg:top-20">
+            <CardHeader
+              title="Add org-wide rule"
+              description={`Applies to all repos under ${activeOrg}.`}
+              icon={<Plus />}
+            />
+            <form
+              className="grid gap-3.5 p-4"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!text.trim()) return;
+                const scope_globs = globs.split(",").map((g) => g.trim()).filter(Boolean);
+                void act(
+                  "org-add",
+                  () =>
+                    api.addOrgMemory(activeOrg, {
+                      kind,
+                      text: text.trim(),
+                      scope_globs: scope_globs.length ? scope_globs : ["**"],
+                      blocking,
+                      confidence: 0.9,
+                    }),
+                  `Saved org-wide rule for ${activeOrg}`,
+                ).then((done) => done && setText(""));
+              }}
+            >
+              <Field label="Organization rule">
+                <Textarea
+                  value={text}
+                  onChange={(e) => setText(e.target.value)}
+                  placeholder="Never log raw JWTs, OAuth tokens, or API keys in structured logs."
+                  maxLength={2000}
+                />
+              </Field>
+              <Field label="Kind">
+                <Select value={kind} onChange={(e) => setKind(e.target.value as MemoryEntry["kind"])}>
+                  {Object.entries(KIND_LABEL).map(([k, v]) => (
+                    <option key={k} value={k}>
+                      {v}
+                    </option>
                   ))}
-                  <Badge tone="success" className="font-mono tabular-nums">
-                    {pct}% confidence
-                  </Badge>
-                  <span className="text-muted-foreground">Applies to: {rule.reposCovered}</span>
-                </div>
-              </li>
-            );
-          })}
-        </ul>
-      </SectionCard>
+                </Select>
+              </Field>
+              <Field label="Applies to" hint="Comma-separated globs across repos">
+                <Input value={globs} onChange={(e) => setGlobs(e.target.value)} className="font-mono text-xs" />
+              </Field>
+              <label className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-surface-subtle/60 px-3 py-2.5 text-xs">
+                <span>Blocks merge readiness across org</span>
+                <Switch checked={blocking} onChange={setBlocking} label="Blocking" />
+              </label>
+              <Button type="submit" disabled={!text.trim()} busy={busy === "org-add"}>
+                <Plus /> Save org rule
+              </Button>
+            </form>
+          </Card>
+        </div>
+      )}
     </div>
   );
 }
@@ -924,11 +997,11 @@ function RepoMemory({ repo }: { repo: string }) {
       {mode === "hygiene" && (
         <HygieneRadar
           repo={repo}
-          items={items}
           busy={busy}
           onEdit={(entry) => setEditing(entry)}
           onArchive={(entry) => void act(`ar:${entry.id}`, () => api.patchMemory(repo, entry.id, { status: "archived" }), "Archived")}
           onDelete={(entry) => setConfirmDelete(entry)}
+          onReload={q.reload}
         />
       )}
 
@@ -1155,6 +1228,12 @@ function RecallSimulator({
   setIncludePending: (v: boolean) => void;
   onEdit: (m: MemoryEntry) => void;
 }) {
+  const api = useApi();
+  const [includeOrg, setIncludeOrg] = useState(true);
+  const [result, setResult] = useState<MemoryRecallResult | null>(null);
+  const [simError, setSimError] = useState<string | null>(null);
+  const [simLoading, setSimLoading] = useState(false);
+
   const samplePaths = useMemo(() => {
     const out = new Set<string>();
     for (const m of items) {
@@ -1173,66 +1252,65 @@ function RecallSimulator({
     return [...out];
   }, [items]);
 
-  const effectivePath = filePath.trim();
-  const snippetTokens = useMemo(() => tokenize(snippet), [snippet]);
-
-  const candidates = useMemo(
-    () => items.filter((m) => m.status === "active" || (includePending && m.status === "pending")),
-    [items, includePending],
+  const effectivePaths = useMemo(
+    () =>
+      filePath
+        .split(/[,\n]+/)
+        .map((p) => p.trim())
+        .filter(Boolean),
+    [filePath],
   );
 
-  const matches = useMemo(() => {
-    if (!effectivePath && !snippetTokens.length) return [];
-    const results: {
-      entry: MemoryEntry;
-      matchedGlobs: string[];
-      matchedKeywords: string[];
-      isGlobalOnly: boolean;
-      score: number;
-    }[] = [];
-
-    for (const entry of candidates) {
-      const matchedGlobs = effectivePath ? entry.scope_globs.filter((g) => globMatchesPath(g, effectivePath)) : [];
-      const entryTokens = new Set(tokenize(`${entry.text} ${entry.scope_globs.join(" ")}`));
-      const matchedKeywords = snippetTokens.filter((t) => entryTokens.has(t));
-
-      const globHit = effectivePath ? matchedGlobs.length > 0 : true;
-      const kwHit = snippetTokens.length > 0 ? matchedKeywords.length > 0 : false;
-
-      if (!globHit && !kwHit) continue;
-      if (!effectivePath && !kwHit) continue;
-
-      const isGlobalOnly = matchedGlobs.length > 0 && matchedGlobs.every((g) => g === "**" || g === "*" || g === "**/*");
-      const specificityBoost = matchedGlobs.length > 0 && !isGlobalOnly ? 40 : matchedGlobs.length > 0 ? 15 : 0;
-      const score = specificityBoost + matchedKeywords.length * 14 + (entry.blocking ? 20 : 0) + normalizeConfidence(entry.confidence) * 0.25;
-
-      results.push({
-        entry,
-        matchedGlobs,
-        matchedKeywords: [...new Set(matchedKeywords)].slice(0, 6),
-        isGlobalOnly,
-        score,
-      });
+  const runSimulation = async (overridePath?: string) => {
+    const paths = overridePath
+      ? [overridePath]
+      : effectivePaths;
+    if (!paths.length && !snippet.trim()) {
+      setResult(null);
+      return;
     }
+    setSimLoading(true);
+    setSimError(null);
+    try {
+      const out = await api.simulateMemoryRecall(repo, {
+        changed_paths: paths,
+        diff_text: snippet,
+        include_pending: includePending,
+        include_org: includeOrg,
+      });
+      setResult(out);
+    } catch (err) {
+      setSimError((err as Error).message);
+    } finally {
+      setSimLoading(false);
+    }
+  };
 
-    return results.sort((a, b) => b.score - a.score);
-  }, [candidates, effectivePath, snippetTokens]);
+  useEffect(() => {
+    if (!effectivePaths.length && !snippet.trim()) {
+      setResult(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void runSimulation();
+    }, 280);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [repo, filePath, snippet, includePending, includeOrg]);
+
+  const matches = result?.matches ?? [];
+  const includedCount = matches.filter((m) => m.included).length;
 
   return (
     <div className="grid gap-5 lg:grid-cols-[22rem_minmax(0,1fr)]">
       <SectionCard
         title="Recall Simulator"
-        description="Test which live repo memory rules fire for a modified file path or diff excerpt."
+        description="Runs the exact backend retrieval & scoring engine (dry-run, zero hit mutation)."
         icon={<Flask />}
-        badge={<FeaturePreviewBadge label="Semantic · Preview" tone="info" />}
+        badge={<StatusPill tone="success">Live engine</StatusPill>}
       >
         <div className="grid gap-4">
-          <p className="rounded-lg border border-info/25 bg-info/8 p-3 text-xs leading-relaxed text-foreground/90">
-            Glob and keyword matching runs live against <span className="font-mono">{repo}</span>'s real rules right now. Embedding-based semantic recall
-            for fuzzy diff matching is coming soon.
-          </p>
-
-          <Field label="Changed file path" hint="Matches against each rule's scope_globs.">
+          <Field label="Changed file path(s)" hint="Comma- or newline-separated paths to match against scope_globs.">
             <Input
               value={filePath}
               onChange={(e) => setFilePath(e.target.value)}
@@ -1254,76 +1332,109 @@ function RecallSimulator({
             ))}
           </div>
 
-          <Field label="Optional diff or code snippet" hint="Boosts rules whose text shares keywords with the changed code.">
+          <Field label="Optional diff or code snippet" hint="Boosts rules via camelCase & keyword overlap with changed code.">
             <Textarea
               value={snippet}
               onChange={(e) => setSnippet(e.target.value)}
-              placeholder="Paste a hunk or symbol names (e.g. sql query, logger.info, token)…"
+              placeholder="Paste a hunk or symbol names (e.g. getUserToken, sql query, logger.info)…"
               className="min-h-24 font-mono text-xs"
             />
           </Field>
 
-          <label className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-surface-subtle/50 px-3 py-2 text-xs">
-            <span>Include pending approvals in simulation</span>
-            <Switch checked={includePending} onChange={setIncludePending} label="Include pending" />
-          </label>
+          <div className="grid gap-2">
+            <label className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-surface-subtle/50 px-3 py-2 text-xs">
+              <span>Include pending approvals</span>
+              <Switch checked={includePending} onChange={setIncludePending} label="Include pending" />
+            </label>
+            <label className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-surface-subtle/50 px-3 py-2 text-xs">
+              <span>Include inherited org rules</span>
+              <Switch checked={includeOrg} onChange={setIncludeOrg} label="Include org rules" />
+            </label>
+          </div>
+
+          {result && (
+            <div className="grid gap-1.5 rounded-lg border border-border/80 bg-surface-subtle/60 p-3 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="text-muted-foreground">Prompt char budget</span>
+                <span className="font-mono tabular-nums text-foreground">
+                  {result.used_chars.toLocaleString()} / {result.max_chars.toLocaleString()}
+                </span>
+              </div>
+              <ProgressBar value={result.used_chars} max={result.max_chars} tone={result.used_chars > result.max_chars * 0.85 ? "warning" : "info"} className="h-1.5" />
+            </div>
+          )}
         </div>
       </SectionCard>
 
       <SectionCard
         title="Matched review rules"
         description={
-          effectivePath || snippetTokens.length
-            ? `${matches.length} of ${candidates.length} candidate rule${candidates.length === 1 ? "" : "s"} would inject into the reviewer prompt.`
-            : "Enter a file path or paste a diff snippet on the left to simulate recall."
+          result
+            ? `${includedCount} of ${result.candidate_count} candidate rule${result.candidate_count === 1 ? "" : "s"} would inject into the reviewer prompt.`
+            : "Enter a file path or paste a diff snippet on the left to simulate exact backend recall."
         }
         icon={<FileMagnifyingGlass />}
         badge={
-          (effectivePath || snippetTokens.length > 0) && (
-            <StatusPill tone={matches.length > 0 ? "success" : "neutral"}>
-              {matches.length} rule{matches.length === 1 ? "" : "s"} fired
+          simLoading ? (
+            <Badge tone="info">Simulating…</Badge>
+          ) : result ? (
+            <StatusPill tone={includedCount > 0 ? "success" : "neutral"}>
+              {includedCount} rule{includedCount === 1 ? "" : "s"} fired
             </StatusPill>
-          )
+          ) : undefined
         }
         padded={false}
       >
-        {!effectivePath && !snippetTokens.length ? (
+        {simError ? (
+          <div className="p-4">
+            <ErrorBox error={simError} onRetry={() => void runSimulation()} />
+          </div>
+        ) : !effectivePaths.length && !snippet.trim() ? (
           <Empty title="Ready to test rule recall" icon={<Flask />}>
-            Pick one of the sample file paths on the left or type any path from <span className="font-mono">{repo}</span> to preview exactly which
-            conventions, facts, and blocking checks fire during a PR review.
+            Pick one of the sample file paths on the left or type any path from <span className="font-mono">{repo}</span> to preview exact backend
+            scoring, org rule inheritance, and prompt budget usage.
           </Empty>
         ) : matches.length === 0 ? (
           <Empty title="No memory rules matched this input" icon={<FileMagnifyingGlass />}>
-            No active{includePending ? " or pending" : ""} rules matched <code>{effectivePath || "your snippet"}</code>. Add a path-scoped rule in the
-            Rules tab if you want PR Agent to enforce conventions here.
+            No active{includePending ? " or pending" : ""} rules matched <code>{filePath || "your snippet"}</code>.
           </Empty>
         ) : (
           <ul className="divide-y divide-border/70">
-            {matches.map(({ entry, matchedGlobs, matchedKeywords, isGlobalOnly }) => {
+            {matches.map((m) => {
+              const entry = m.entry;
               const pct = normalizeConfidence(entry.confidence);
               return (
-                <li key={entry.id} className="grid gap-2.5 px-5 py-4">
+                <li key={`${m.inherited_org ?? "repo"}-${entry.id}`} className={cn("grid gap-2.5 px-5 py-4", !m.included && "opacity-55")}>
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <p className="max-w-3xl text-sm leading-relaxed text-foreground">{entry.text}</p>
-                    <Button size="xs" variant="ghost" onClick={() => onEdit(entry)} title="Edit rule">
-                      <PencilSimple /> Edit
-                    </Button>
+                    <div className="flex items-center gap-1.5">
+                      <Badge tone={m.included ? "accent" : "neutral"} className="font-mono tabular-nums">
+                        score {m.score.toFixed(2)}
+                      </Badge>
+                      {!m.inherited_org && (
+                        <Button size="xs" variant="ghost" onClick={() => onEdit(entry)} title="Edit rule">
+                          <PencilSimple /> Edit
+                        </Button>
+                      )}
+                    </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 text-xs">
                     <Badge tone={KIND_TONE[entry.kind]}>{KIND_LABEL[entry.kind]}</Badge>
+                    {m.inherited_org && <Badge tone="info">org: {m.inherited_org}</Badge>}
                     {entry.blocking && <Badge tone="danger">blocking</Badge>}
                     {entry.status === "pending" && <Badge tone="warning">pending</Badge>}
+                    {!m.included && <Badge tone="neutral">budget exceeded</Badge>}
                     <Badge tone={confidenceTone(pct)} className="font-mono tabular-nums">
                       {pct}% conf
                     </Badge>
-                    {matchedGlobs.map((g) => (
-                      <CodeChip key={g} tone={isGlobalOnly ? "neutral" : "accent"}>
+                    {m.matched_globs.map((g) => (
+                      <CodeChip key={g} tone={m.specific_match ? "accent" : "neutral"}>
                         matched: {g}
                       </CodeChip>
                     ))}
-                    {matchedKeywords.map((kw) => (
+                    {m.matched_keywords.map((kw) => (
                       <Badge key={kw} tone="info">
-                        keyword: {kw}
+                        kw: {kw}
                       </Badge>
                     ))}
                   </div>
@@ -1339,104 +1450,137 @@ function RecallSimulator({
 
 function HygieneRadar({
   repo,
-  items,
   busy,
   onEdit,
   onArchive,
   onDelete,
+  onReload,
 }: {
   repo: string;
-  items: MemoryEntry[];
   busy: string | null;
   onEdit: (m: MemoryEntry) => void;
   onArchive: (m: MemoryEntry) => void;
   onDelete: (m: MemoryEntry) => void;
+  onReload: () => Promise<void>;
 }) {
-  const nonArchived = useMemo(() => items.filter((m) => m.status !== "archived"), [items]);
+  const api = useApi();
+  const { busy: hBusy, run } = useAction();
+  const hq = useQuery<MemoryHygieneReport>(() => api.memoryHygiene(repo, 14), [repo]);
 
-  // Real local heuristic checks over loaded entries
-  const duplicatePairs = useMemo(() => {
-    const pairs: { a: MemoryEntry; b: MemoryEntry; similarity: number }[] = [];
-    const tokensById = new Map(nonArchived.map((m) => [m.id, tokenize(m.text)]));
-    for (let i = 0; i < nonArchived.length; i++) {
-      for (let j = i + 1; j < nonArchived.length; j++) {
-        const a = nonArchived[i];
-        const b = nonArchived[j];
-        const sim = jaccardSimilarity(tokensById.get(a.id) ?? [], tokensById.get(b.id) ?? []);
-        if (sim >= 0.45) {
-          pairs.push({ a, b, similarity: Math.round(sim * 100) });
-        }
-      }
+  const mergePair = async (a: MemoryEntry, b: MemoryEntry) => {
+    const out = await run(
+      `merge:${a.id}:${b.id}`,
+      () => api.mergeMemories(repo, { keep_id: a.id, merge_ids: [b.id], archive_merged: true }),
+      "Merged overlapping rules into one canonical entry",
+    );
+    if (out) {
+      await Promise.all([hq.reload(), onReload()]);
     }
-    return pairs.sort((x, y) => y.similarity - x.similarity).slice(0, 6);
-  }, [nonArchived]);
+  };
 
-  const lowConfidenceEntries = useMemo(
-    () => nonArchived.filter((m) => normalizeConfidence(m.confidence) < 60),
-    [nonArchived],
-  );
+  const runDecay = async () => {
+    const out = await run(
+      "decay",
+      () => api.decayMemories(repo, { stale_days: 14, decay_step: 0.15, archive_below: 0.35 }),
+      "Applied confidence decay to stale zero-hit rules",
+    );
+    if (out) {
+      await Promise.all([hq.reload(), onReload()]);
+    }
+  };
 
-  const staleZeroHitEntries = useMemo(() => {
-    const cutoff = Date.now() - 14 * 24 * 60 * 60 * 1000;
-    return nonArchived.filter((m) => {
-      const ts = new Date(m.created_at).getTime();
-      return m.hits === 0 && Number.isFinite(ts) && ts < cutoff;
-    });
-  }, [nonArchived]);
+  if (hq.loading && !hq.data) return <Spinner label={`Analyzing memory hygiene for ${repo}…`} />;
+  if (hq.error) return <ErrorBox error={hq.error} onRetry={hq.reload} />;
 
-  const pruningCandidates = useMemo(
-    () => [...new Map([...lowConfidenceEntries, ...staleZeroHitEntries].map((m) => [m.id, m])).values()],
-    [lowConfidenceEntries, staleZeroHitEntries],
-  );
+  const report = hq.data!;
+  const duplicatePairs = report.duplicate_pairs;
+  const contradictions = report.contradictions;
+  const pruningCandidates = [
+    ...new Map([...report.low_confidence, ...report.stale_entries].map((m) => [m.id, m])).values(),
+  ];
 
   return (
     <div className="grid gap-5">
-      {/* Upcoming Automated Hygiene Banner */}
-      <div className="grid gap-3 md:grid-cols-3">
-        {[
-          {
-            icon: GitMerge,
-            title: "Automatic duplicate merging",
-            detail: "Consolidate overlapping PR learnings into a single canonical rule with combined hit telemetry.",
-            liveCount: `${duplicatePairs.length} candidate pair${duplicatePairs.length === 1 ? "" : "s"} detected locally`,
-          },
-          {
-            icon: Warning,
-            title: "Contradiction detection",
-            detail: "Flag mutually conflicting path conventions before they cause noisy or oscillating review comments.",
-            liveCount: "LLM contradiction pass coming soon",
-          },
-          {
-            icon: Stack,
-            title: "Stale learning decay",
-            detail: "Gradually lower confidence on zero-hit rules whose target paths have been refactored or removed.",
-            liveCount: `${staleZeroHitEntries.length} zero-hit rule${staleZeroHitEntries.length === 1 ? "" : "s"} > 14d old`,
-          },
-        ].map((card) => {
-          const Icon = card.icon;
-          return (
-            <Card key={card.title} className="grid gap-2.5 p-4">
-              <div className="flex items-start justify-between gap-2">
-                <div className="flex size-8 items-center justify-center rounded-lg border border-border/80 bg-surface-subtle text-primary">
-                  <Icon className="size-4" />
-                </div>
-                <FeaturePreviewBadge label="Preview" />
-              </div>
-              <div>
-                <h3 className="text-sm font-semibold text-foreground">{card.title}</h3>
-                <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{card.detail}</p>
-              </div>
-              <div className="border-t border-border/70 pt-2 font-mono text-[11px] text-muted-foreground">{card.liveCount}</div>
-            </Card>
-          );
-        })}
+      {/* Live Hygiene Summary Strip */}
+      <div className="grid gap-3 md:grid-cols-4">
+        <KpiCard
+          label="Memory health"
+          value={`${report.health_score}/100`}
+          hint={`${report.total_active_and_pending} active & pending entries`}
+          icon={<ShieldCheck />}
+          tone={report.health_score >= 80 ? "success" : report.health_score >= 55 ? "warning" : "danger"}
+        />
+        <KpiCard
+          label="Overlapping pairs"
+          value={duplicatePairs.length}
+          hint="One-click merge combines scopes & hits"
+          icon={<GitMerge />}
+          tone={duplicatePairs.length ? "warning" : "success"}
+        />
+        <KpiCard
+          label="Contradictions"
+          value={contradictions.length}
+          hint="Conflicting rules on overlapping paths"
+          icon={<Warning />}
+          tone={contradictions.length ? "danger" : "success"}
+        />
+        <KpiCard
+          label="Stale zero-hit"
+          value={report.stale_entries.length}
+          hint="Unused rules > 14 days old"
+          icon={<Stack />}
+          tone={report.stale_entries.length ? "info" : "success"}
+        />
       </div>
 
-      {/* Real Client-Side Hygiene Audit */}
+      {/* Contradictions Panel (when detected) */}
+      {contradictions.length > 0 && (
+        <SectionCard
+          title="Potential contradictions"
+          description="Rules with overlapping file scopes and opposing directives (e.g. always vs never) on the same topics."
+          icon={<Warning />}
+          badge={<Badge tone="danger">{contradictions.length} conflict{contradictions.length === 1 ? "" : "s"}</Badge>}
+        >
+          <div className="grid gap-3">
+            {contradictions.map(({ a, b, shared_topics, polarity_a, polarity_b }) => (
+              <div key={`${a.id}-${b.id}`} className="grid gap-2.5 rounded-xl border border-destructive/35 bg-destructive/6 p-3.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge tone="danger">{polarity_a} vs {polarity_b}</Badge>
+                    {shared_topics.map((t) => (
+                      <CodeChip key={t}>{t}</CodeChip>
+                    ))}
+                  </div>
+                  <div className="flex gap-1">
+                    <Button size="xs" variant="outline" onClick={() => onEdit(a)}>
+                      Edit first
+                    </Button>
+                    <Button size="xs" variant="ghost" busy={busy === `ar:${b.id}`} onClick={() => onArchive(b)}>
+                      Archive second
+                    </Button>
+                  </div>
+                </div>
+                <div className="grid gap-1.5 sm:grid-cols-2">
+                  <div className="rounded-md border border-border/70 bg-card p-2.5">
+                    <span className="mb-1 block font-mono text-[10px] uppercase text-muted-foreground">{polarity_a} · {a.scope_globs.join(", ")}</span>
+                    <p className="text-foreground">{a.text}</p>
+                  </div>
+                  <div className="rounded-md border border-border/70 bg-card p-2.5">
+                    <span className="mb-1 block font-mono text-[10px] uppercase text-muted-foreground">{polarity_b} · {b.scope_globs.join(", ")}</span>
+                    <p className="text-foreground">{b.text}</p>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </SectionCard>
+      )}
+
+      {/* Duplicates + Stale/Low-Confidence Grid */}
       <div className="grid gap-5 lg:grid-cols-2">
         <SectionCard
-          title="Potential overlaps"
-          description={`Client-side token similarity scan across ${nonArchived.length} entries in ${repo}.`}
+          title="Overlapping rules"
+          description="Consolidate duplicate learnings into a single canonical rule with combined globs & hit telemetry."
           icon={<GitMerge />}
           badge={<Badge tone={duplicatePairs.length ? "warning" : "success"}>{duplicatePairs.length} found</Badge>}
         >
@@ -1444,16 +1588,21 @@ function HygieneRadar({
             <div className="grid gap-3">
               {duplicatePairs.map(({ a, b, similarity }) => (
                 <div key={`${a.id}-${b.id}`} className="grid gap-2.5 rounded-xl border border-warning/30 bg-warning/6 p-3.5 text-xs">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <Badge tone="warning" className="font-mono tabular-nums">
                       ~{similarity}% token overlap
                     </Badge>
                     <div className="flex gap-1">
-                      <Button size="xs" variant="outline" onClick={() => onEdit(a)}>
-                        Edit first
+                      <Button
+                        size="xs"
+                        variant="primary"
+                        busy={hBusy === `merge:${a.id}:${b.id}`}
+                        onClick={() => void mergePair(a, b)}
+                      >
+                        <GitMerge /> Merge into first
                       </Button>
                       <Button size="xs" variant="ghost" busy={busy === `ar:${b.id}`} onClick={() => onArchive(b)}>
-                        Archive duplicate
+                        Archive second
                       </Button>
                     </div>
                   </div>
@@ -1476,6 +1625,13 @@ function HygieneRadar({
           description="Entries scoring below 60% confidence or with zero hits after 14 days."
           icon={<ShieldWarning />}
           badge={<Badge tone={pruningCandidates.length ? "info" : "success"}>{pruningCandidates.length}</Badge>}
+          actions={
+            report.stale_entries.length > 0 ? (
+              <Button size="xs" variant="outline" busy={hBusy === "decay"} onClick={() => void runDecay()}>
+                Decay stale ({report.stale_entries.length})
+              </Button>
+            ) : undefined
+          }
         >
           {pruningCandidates.length ? (
             <ul className="divide-y divide-border/70">
@@ -1535,6 +1691,7 @@ function EditMemoryDialog({
   const [text, setText] = useState(entry.text);
   const [kind, setKind] = useState<MemoryEntry["kind"]>(entry.kind);
   const [globs, setGlobs] = useState(entry.scope_globs.join(", "));
+  const [confidence, setConfidence] = useState(() => normalizeConfidence(entry.confidence));
   const [blocking, setBlocking] = useState(entry.blocking);
 
   return (
@@ -1548,7 +1705,13 @@ function EditMemoryDialog({
             .split(",")
             .map((g) => g.trim())
             .filter(Boolean);
-          void onSave({ text: text.trim(), kind, scope_globs: scope_globs.length ? scope_globs : ["**"], blocking });
+          void onSave({
+            text: text.trim(),
+            kind,
+            scope_globs: scope_globs.length ? scope_globs : ["**"],
+            confidence: Math.round(confidence) / 100,
+            blocking,
+          });
         }}
       >
         <Field label="Rule or fact">
@@ -1565,6 +1728,19 @@ function EditMemoryDialog({
         </Field>
         <Field label="Applies to" hint="Comma-separated globs">
           <Input value={globs} onChange={(e) => setGlobs(e.target.value)} className="font-mono text-xs" />
+        </Field>
+        <Field label={`Confidence: ${confidence}%`}>
+          <div className="flex h-9 items-center gap-2.5 rounded-lg border border-input bg-surface-subtle/80 px-3">
+            <input
+              type="range"
+              min={0}
+              max={100}
+              value={confidence}
+              onChange={(e) => setConfidence(Number(e.target.value))}
+              className="flex-1 accent-primary"
+            />
+            <span className="w-10 text-right font-mono text-xs font-semibold tabular-nums text-foreground">{confidence}%</span>
+          </div>
         </Field>
         <label className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-surface-subtle/60 px-3 py-2 text-xs">
           <span>Blocks merge readiness when violated</span>

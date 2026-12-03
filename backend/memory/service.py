@@ -586,12 +586,14 @@ def retrieve_for_diff(
     diff_text: str = "",
     *,
     max_chars: int = 6000,
+    include_org: bool = True,
 ) -> dict[str, Any]:
     """Select active memories matching ``changed_paths``, ranked by keyword
     overlap with ``diff_text``, confidence, blocking priority, and recency.
 
-    Enforces ``max_chars`` budget and increments ``hits`` + updates ``last_used``
-    on all returned entries.
+    Automatically inherits active org-wide shared memories for ``repo``'s owner
+    when ``include_org`` is True. Enforces ``max_chars`` budget and increments
+    ``hits`` + updates ``last_used`` on all returned entries.
     """
     dm.memory_prefix(repo)
     norm_paths = [_norm_path(p) for p in (changed_paths or []) if _norm_path(p)]
@@ -599,6 +601,15 @@ def retrieve_for_diff(
         return {"rules": [], "dismissed": [], "used_ids": []}
 
     active = list_memories(repo, status="active")
+    if include_org:
+        org = repo.split("/", 1)[0]
+        repo_texts = {_norm_dedupe_text(str(e.get("text") or "")) for e in active}
+        for org_entry in list_org_memories(org, status="active"):
+            norm_text = _norm_dedupe_text(str(org_entry.get("text") or ""))
+            if norm_text and norm_text not in repo_texts:
+                tagged = dict(org_entry)
+                tagged["inherited_org"] = org
+                active.append(tagged)
     if not active:
         return {"rules": [], "dismissed": [], "used_ids": []}
 
@@ -745,10 +756,17 @@ def _record_retrieval_hits(
     seen = seen_ids if seen_ids is not None else set()
     for entry in entries:
         mem_id = str(entry.get("id") or "")
-        if not valid_memory_id(mem_id) or mem_id in seen:
+        inherited_org = str(entry.get("inherited_org") or "").strip()
+        seen_key = f"org:{inherited_org.lower()}:{mem_id}" if inherited_org else mem_id
+        if not valid_memory_id(mem_id) or seen_key in seen:
             continue
-        key = dm.memory_key(repo, mem_id)
-        with store.key_lock(f"memlock:{repo.lower()}:{mem_id}"):
+        if inherited_org:
+            key = dm.org_memory_key(inherited_org, mem_id)
+            lock_key = f"orgmemlock:{inherited_org.lower()}:{mem_id}"
+        else:
+            key = dm.memory_key(repo, mem_id)
+            lock_key = f"memlock:{repo.lower()}:{mem_id}"
+        with store.key_lock(lock_key):
             latest = store.rget_json(key)
             if not isinstance(latest, dict) or latest.get("status") != "active":
                 continue
@@ -765,19 +783,25 @@ def _record_retrieval_hits(
                 and budget["dismissed_used"] + cost > dismissed_budget_cap
             ):
                 if deferred_dismissed is not None:
-                    deferred_dismissed.append(latest)
+                    deferred_item = dict(latest)
+                    if inherited_org:
+                        deferred_item["inherited_org"] = inherited_org
+                    deferred_dismissed.append(deferred_item)
                 continue
             updated = dict(latest)
             updated["hits"] = int(updated.get("hits") or 0) + 1
             updated["last_used"] = now_iso
             store.rset_json(key, updated)
+            returned = dict(updated)
+            if inherited_org:
+                returned["inherited_org"] = inherited_org
             budget["used"] += cost
             if is_dismissed:
                 budget["dismissed_used"] += cost
-                dismissed_out.append(updated)
+                dismissed_out.append(returned)
             else:
-                rules_out.append(updated)
-            seen.add(mem_id)
+                rules_out.append(returned)
+            seen.add(seen_key)
             used_ids.append(mem_id)
 
 
@@ -1834,3 +1858,570 @@ def extract_learnings_from_merged_pr(
         created.append(mem)
 
     return created
+
+
+# ---------------------------------------------------------------------------
+# Org-wide shared memory (inherited by all repos under the same owner/org)
+# ---------------------------------------------------------------------------
+
+
+def _org_lock_key(org: str) -> str:
+    return f"orgmemlock:{org.lower()}"
+
+
+def _load_all_org_raw(org: str) -> list[dict[str, Any]]:
+    prefix = dm.org_memory_prefix(org)
+    keys = store.rkeys(f"{prefix}*")
+    if not keys:
+        return []
+    entries: list[dict[str, Any]] = []
+    for item in store.rget_json_many(keys):
+        if isinstance(item, dict) and item.get("id") and item.get("text"):
+            entries.append(item)
+    return entries
+
+
+def _generate_org_mem_id(org: str) -> str:
+    for _ in range(8):
+        candidate = uuid.uuid4().hex[:10]
+        if store.rget(dm.org_memory_key(org, candidate)) is None:
+            return candidate
+    return uuid.uuid4().hex[:16]
+
+
+def list_org_memories(
+    org: str,
+    *,
+    status: str | None = None,
+    kind: str | None = None,
+) -> list[dict[str, Any]]:
+    """List org-wide shared memories for ``org``."""
+    entries = _load_all_org_raw(org)
+    if status is not None:
+        entries = [e for e in entries if e.get("status") == status]
+    if kind is not None:
+        entries = [e for e in entries if e.get("kind") == kind]
+    entries.sort(key=lambda e: (str(e.get("created_at") or ""), str(e.get("id") or "")), reverse=True)
+    return entries
+
+
+def get_org_memory(org: str, mem_id: str) -> dict[str, Any] | None:
+    dm.org_memory_prefix(org)
+    if not valid_memory_id(mem_id):
+        return None
+    raw = store.rget_json(dm.org_memory_key(org, mem_id))
+    return raw if isinstance(raw, dict) else None
+
+
+def add_org_memory(org: str, entry: dm.MemoryEntry | dict[str, Any]) -> dict[str, Any]:
+    """Create and persist an org-wide shared memory entry."""
+    dm.org_memory_prefix(org)
+    with store.key_lock(_org_lock_key(org)):
+        data = entry.model_dump() if isinstance(entry, dm.MemoryEntry) else dict(entry)
+        if isinstance(data.get("text"), str):
+            data["text"] = data["text"].strip()
+        data["scope_globs"] = _norm_globs(data.get("scope_globs"))
+        supplied_id = str(data.get("id") or "").strip()
+        if supplied_id:
+            if not valid_memory_id(supplied_id):
+                raise ValueError("invalid memory id")
+            mem_id = supplied_id
+        else:
+            mem_id = _generate_org_mem_id(org)
+        data["id"] = mem_id
+        if not data.get("created_at"):
+            data["created_at"] = _now_iso()
+        validated = dm.MemoryEntry.model_validate(data).model_dump()
+        validated["scope_globs"] = _norm_globs(validated["scope_globs"])
+        store.rset_json(dm.org_memory_key(org, mem_id), validated)
+        # Enforce cap
+        all_entries = _load_all_org_raw(org)
+        excess = len(all_entries) - max(1, int(dm.ORG_MEMORY_MAX_ENTRIES))
+        if excess > 0:
+            victims = sorted(
+                all_entries,
+                key=lambda e: _eviction_key(e, protected=str(e.get("id") or "") == mem_id),
+            )[:excess]
+            for v in victims:
+                vid = str(v.get("id") or "")
+                if vid:
+                    store.rdelete(dm.org_memory_key(org, vid))
+        return validated
+
+
+def update_org_memory(org: str, mem_id: str, patch: dict[str, Any]) -> dict[str, Any] | None:
+    dm.org_memory_prefix(org)
+    if not valid_memory_id(mem_id):
+        return None
+    key = dm.org_memory_key(org, mem_id)
+    with store.key_lock(f"orgmemlock:{org.lower()}:{mem_id}"):
+        existing = store.rget_json(key)
+        if not isinstance(existing, dict):
+            return None
+        merged = dict(existing)
+        for field_key, value in patch.items():
+            if field_key not in _UPDATABLE_FIELDS:
+                continue
+            if field_key == "text" and isinstance(value, str):
+                merged[field_key] = value.strip()
+            elif field_key == "scope_globs":
+                merged[field_key] = _norm_globs(value)
+            else:
+                merged[field_key] = value
+        validated = dm.MemoryEntry.model_validate(merged).model_dump()
+        validated["scope_globs"] = _norm_globs(validated["scope_globs"])
+        store.rset_json(key, validated)
+        return validated
+
+
+def delete_org_memory(org: str, mem_id: str) -> bool:
+    dm.org_memory_prefix(org)
+    if not valid_memory_id(mem_id):
+        return False
+    with store.key_lock(f"orgmemlock:{org.lower()}:{mem_id}"):
+        return store.rdelete(dm.org_memory_key(org, mem_id)) > 0
+
+
+# ---------------------------------------------------------------------------
+# Dry-run Recall Simulator (exact backend scoring without mutating hits)
+# ---------------------------------------------------------------------------
+
+
+def simulate_retrieval(
+    repo: str,
+    changed_paths: list[str],
+    diff_text: str = "",
+    *,
+    max_chars: int = 6000,
+    include_pending: bool = False,
+    include_org: bool = True,
+) -> dict[str, Any]:
+    """Dry-run version of ``retrieve_for_diff`` returning per-entry score
+    breakdowns, matched globs/keywords, and budget accounting without
+    incrementing ``hits`` or updating ``last_used``."""
+    dm.memory_prefix(repo)
+    norm_paths = [_norm_path(p) for p in (changed_paths or []) if _norm_path(p)]
+    if (not norm_paths and not str(diff_text or "").strip()) or max_chars <= 0:
+        return {
+            "repo": repo,
+            "matches": [],
+            "used_chars": 0,
+            "max_chars": max(0, int(max_chars)),
+            "candidate_count": 0,
+        }
+
+    statuses = {"active", "pending"} if include_pending else {"active"}
+    candidates = [e for e in _load_all_raw(repo) if e.get("status") in statuses]
+    if include_org:
+        org = repo.split("/", 1)[0]
+        repo_texts = {_norm_dedupe_text(str(e.get("text") or "")) for e in candidates}
+        for org_entry in list_org_memories(org, status="active"):
+            norm_text = _norm_dedupe_text(str(org_entry.get("text") or ""))
+            if norm_text and norm_text not in repo_texts:
+                tagged = dict(org_entry)
+                tagged["inherited_org"] = org
+                candidates.append(tagged)
+
+    diff_tokens = _extract_tokens(diff_text) | _extract_tokens(" ".join(norm_paths))
+    now = datetime.now(timezone.utc)
+
+    scored_rules: list[tuple[tuple[float, float, str, str], dict[str, Any]]] = []
+    scored_dismissed: list[tuple[tuple[float, float, str, str], dict[str, Any]]] = []
+
+    for entry in candidates:
+        globs = _norm_globs(entry.get("scope_globs"))
+        matched_globs: list[str] = []
+        specific = False
+        if norm_paths:
+            for g in globs:
+                if any(_glob_matches(p, g) for p in norm_paths):
+                    matched_globs.append(g)
+                    if g not in ("**", "*"):
+                        specific = True
+            if not matched_globs:
+                continue
+        mem_tokens = _extract_tokens(str(entry.get("text") or ""))
+        overlap_tokens = sorted(mem_tokens & diff_tokens) if (mem_tokens and diff_tokens) else []
+        if not norm_paths and not overlap_tokens:
+            continue
+        overlap = (len(overlap_tokens) / len(mem_tokens)) if mem_tokens else 0.0
+        confidence = float(entry.get("confidence", 0.7))
+        blocking_bonus = 3.0 if entry.get("blocking") else 0.0
+        specificity_bonus = 0.5 if specific else 0.0
+        ref_dt = _parse_iso(entry.get("last_used")) or _parse_iso(entry.get("created_at"))
+        if ref_dt is not None:
+            age_days = max(0.0, (now - ref_dt).total_seconds() / 86400.0)
+            recency = 1.0 / (1.0 + age_days / 30.0)
+        else:
+            recency = 0.25
+
+        score = blocking_bonus + (overlap * 4.0) + (confidence * 2.0) + recency + specificity_bonus
+        cost = _entry_char_cost(entry)
+        record = {
+            "entry": entry,
+            "score": round(score, 3),
+            "matched_globs": matched_globs,
+            "matched_keywords": overlap_tokens[:8],
+            "specific_match": specific,
+            "char_cost": cost,
+            "inherited_org": entry.get("inherited_org"),
+            "breakdown": {
+                "blocking": round(blocking_bonus, 3),
+                "keyword_overlap": round(overlap * 4.0, 3),
+                "confidence": round(confidence * 2.0, 3),
+                "recency": round(recency, 3),
+                "specificity": round(specificity_bonus, 3),
+            },
+        }
+        sort_key = (score, confidence, str(entry.get("created_at") or ""), str(entry.get("id") or ""))
+        if entry.get("kind") == "dismissed_pattern":
+            scored_dismissed.append((sort_key, record))
+        else:
+            scored_rules.append((sort_key, record))
+
+    scored_rules.sort(key=lambda item: item[0], reverse=True)
+    scored_dismissed.sort(key=lambda item: item[0], reverse=True)
+
+    used_chars = 0
+    dismissed_cap = max_chars // 4 if scored_rules else max_chars
+    dismissed_used = 0
+    results: list[dict[str, Any]] = []
+    overflow_dismissed: list[dict[str, Any]] = []
+
+    for _, rec in scored_dismissed:
+        cost = rec["char_cost"]
+        if dismissed_used + cost <= dismissed_cap and used_chars + cost <= max_chars:
+            dismissed_used += cost
+            used_chars += cost
+            results.append({**rec, "included": True, "excluded_reason": None})
+        else:
+            overflow_dismissed.append(rec)
+
+    for _, rec in scored_rules:
+        cost = rec["char_cost"]
+        if used_chars + cost <= max_chars:
+            used_chars += cost
+            results.append({**rec, "included": True, "excluded_reason": None})
+        else:
+            results.append({**rec, "included": False, "excluded_reason": "budget_exceeded"})
+
+    for rec in overflow_dismissed:
+        cost = rec["char_cost"]
+        if used_chars + cost <= max_chars:
+            used_chars += cost
+            results.append({**rec, "included": True, "excluded_reason": None})
+        else:
+            results.append({**rec, "included": False, "excluded_reason": "budget_exceeded"})
+
+    results.sort(key=lambda r: (1 if r["included"] else 0, r["score"]), reverse=True)
+    return {
+        "repo": repo,
+        "matches": results,
+        "used_chars": used_chars,
+        "max_chars": max_chars,
+        "candidate_count": len(candidates),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Memory Hygiene: duplicate detection, contradiction radar, merge, stale decay
+# ---------------------------------------------------------------------------
+
+_POSITIVE_POLARITY_RE = re.compile(
+    r"(?i)\b(?:always|must|prefer|require|requires|use|enforce|ensure|keep|mandatory)\b"
+)
+_NEGATIVE_POLARITY_RE = re.compile(
+    r"(?i)\b(?:never|avoid|do\s+not|don'?t|forbid|forbidden|prohibited|disallow|disallowed|ban|banned|no\s+longer)\b"
+)
+_POLARITY_STOPWORDS = frozenset({
+    "always", "never", "must", "avoid", "prefer", "require", "requires",
+    "enforce", "ensure", "keep", "mandatory", "forbid", "forbidden",
+    "prohibited", "disallow", "disallowed", "banned", "longer", "dont",
+    "rule", "rules", "convention", "conventions", "repo", "repository",
+    "code", "codebase", "file", "files",
+})
+
+
+def _globs_can_overlap(globs_a: list[str], globs_b: list[str]) -> bool:
+    na = _norm_globs(globs_a)
+    nb = _norm_globs(globs_b)
+    if any(g in ("**", "*", "**/*") for g in na) or any(g in ("**", "*", "**/*") for g in nb):
+        return True
+    if set(na) & set(nb):
+        return True
+    for ga in na:
+        prefix_a = ga.split("*", 1)[0].rstrip("/")
+        for gb in nb:
+            prefix_b = gb.split("*", 1)[0].rstrip("/")
+            if not prefix_a or not prefix_b:
+                # Extension-based globs: check shared suffix if both end with an extension.
+                _, ext_a = posixpath.splitext(ga)
+                _, ext_b = posixpath.splitext(gb)
+                if ext_a and ext_b and ext_a.lower() == ext_b.lower():
+                    return True
+                continue
+            if prefix_a == prefix_b or prefix_a.startswith(prefix_b + "/") or prefix_b.startswith(prefix_a + "/"):
+                return True
+    return False
+
+
+def _rule_polarity(text: str) -> str:
+    has_pos = bool(_POSITIVE_POLARITY_RE.search(text))
+    has_neg = bool(_NEGATIVE_POLARITY_RE.search(text))
+    if has_neg and not has_pos:
+        return "negative"
+    if has_pos and not has_neg:
+        return "positive"
+    if has_neg and has_pos:
+        # Check which appears first in the directive
+        m_pos = _POSITIVE_POLARITY_RE.search(text)
+        m_neg = _NEGATIVE_POLARITY_RE.search(text)
+        if m_neg and m_pos:
+            return "negative" if m_neg.start() < m_pos.start() else "positive"
+    return "neutral"
+
+
+def analyze_hygiene(
+    repo: str,
+    *,
+    stale_days: int = 14,
+    overlap_threshold: float = 0.45,
+) -> dict[str, Any]:
+    """Analyze repository memory health: duplicate/overlapping rules,
+    contradictory directives on overlapping scopes, low-confidence entries,
+    and stale zero-hit entries."""
+    dm.memory_prefix(repo)
+    non_archived = [e for e in list_memories(repo) if e.get("status") != "archived"]
+    now = datetime.now(timezone.utc)
+
+    tokens_by_id: dict[str, set[str]] = {}
+    subject_tokens_by_id: dict[str, set[str]] = {}
+    polarity_by_id: dict[str, str] = {}
+    for entry in non_archived:
+        eid = str(entry["id"])
+        txt = str(entry.get("text") or "")
+        toks = _extract_tokens(txt)
+        tokens_by_id[eid] = toks
+        subject_tokens_by_id[eid] = toks - _POLARITY_STOPWORDS
+        polarity_by_id[eid] = _rule_polarity(txt)
+
+    duplicate_pairs: list[dict[str, Any]] = []
+    contradictions: list[dict[str, Any]] = []
+
+    for i in range(len(non_archived)):
+        a = non_archived[i]
+        aid = str(a["id"])
+        ta = tokens_by_id[aid]
+        sa = subject_tokens_by_id[aid]
+        pa = polarity_by_id[aid]
+        for j in range(i + 1, len(non_archived)):
+            b = non_archived[j]
+            bid = str(b["id"])
+            tb = tokens_by_id[bid]
+            sb = subject_tokens_by_id[bid]
+            pb = polarity_by_id[bid]
+
+            union = ta | tb
+            sim = (len(ta & tb) / len(union)) if union else 0.0
+            scopes_overlap = _globs_can_overlap(a.get("scope_globs") or [], b.get("scope_globs") or [])
+
+            if (
+                scopes_overlap
+                and pa != "neutral"
+                and pb != "neutral"
+                and pa != pb
+                and a.get("kind") != "dismissed_pattern"
+                and b.get("kind") != "dismissed_pattern"
+            ):
+                shared_subjects = sorted(sa & sb)
+                if len(shared_subjects) >= 2:
+                    contradictions.append({
+                        "a": a,
+                        "b": b,
+                        "shared_topics": shared_subjects[:6],
+                        "polarity_a": pa,
+                        "polarity_b": pb,
+                    })
+                    continue
+
+            if sim >= overlap_threshold:
+                duplicate_pairs.append({
+                    "a": a,
+                    "b": b,
+                    "similarity": round(sim * 100),
+                    "shared_tokens": sorted(ta & tb)[:6],
+                    "scopes_overlap": scopes_overlap,
+                })
+
+    duplicate_pairs.sort(key=lambda x: x["similarity"], reverse=True)
+    contradictions.sort(key=lambda x: len(x["shared_topics"]), reverse=True)
+
+    low_confidence = [
+        e for e in non_archived if float(e.get("confidence", 0.7)) < 0.60
+    ]
+
+    stale_entries: list[dict[str, Any]] = []
+    for e in non_archived:
+        hits = int(e.get("hits") or 0)
+        ref_dt = _parse_iso(e.get("last_used")) or _parse_iso(e.get("created_at"))
+        if ref_dt is None:
+            continue
+        age_days = (now - ref_dt).total_seconds() / 86400.0
+        if (hits == 0 and age_days >= stale_days) or age_days >= stale_days * 3:
+            stale_entries.append({**e, "age_days": round(age_days, 1)})
+
+    penalty = (
+        len(contradictions) * 15
+        + len(duplicate_pairs) * 5
+        + len(low_confidence) * 3
+        + len(stale_entries) * 2
+    )
+    health_score = max(0, min(100, 100 - penalty))
+
+    return {
+        "repo": repo,
+        "total_active_and_pending": len(non_archived),
+        "health_score": health_score,
+        "duplicate_pairs": duplicate_pairs[:12],
+        "contradictions": contradictions[:12],
+        "low_confidence": low_confidence[:20],
+        "stale_entries": stale_entries[:20],
+    }
+
+
+def merge_memories(
+    repo: str,
+    keep_id: str,
+    merge_ids: list[str],
+    *,
+    text: str | None = None,
+    scope_globs: list[str] | None = None,
+    blocking: bool | None = None,
+    archive_merged: bool = True,
+) -> dict[str, Any]:
+    """Consolidate ``merge_ids`` into ``keep_id``, unioning scope globs,
+    summing hit counts, keeping highest confidence & blocking flag, and
+    archiving (or deleting) the merged duplicates."""
+    dm.memory_prefix(repo)
+    if not valid_memory_id(keep_id):
+        raise ValueError("invalid keep_id")
+    clean_merge_ids = [
+        mid for mid in (merge_ids or [])
+        if valid_memory_id(mid) and mid != keep_id
+    ]
+    if not clean_merge_ids:
+        raise ValueError("merge_ids must contain at least one distinct valid memory id")
+
+    with store.key_lock(_repo_lock_key(repo)):
+        keep = store.rget_json(dm.memory_key(repo, keep_id))
+        if not isinstance(keep, dict):
+            raise KeyError("keep_id not found")
+
+        merged_records: list[dict[str, Any]] = []
+        for mid in clean_merge_ids:
+            rec = store.rget_json(dm.memory_key(repo, mid))
+            if isinstance(rec, dict):
+                merged_records.append(rec)
+
+        if not merged_records:
+            raise KeyError("none of merge_ids were found")
+
+        combined_globs = list(_norm_globs(scope_globs if scope_globs is not None else keep.get("scope_globs")))
+        total_hits = int(keep.get("hits") or 0)
+        max_conf = float(keep.get("confidence", 0.7))
+        is_blocking = bool(keep.get("blocking")) if blocking is None else bool(blocking)
+        latest_used = keep.get("last_used")
+
+        for rec in merged_records:
+            if scope_globs is None:
+                for g in _norm_globs(rec.get("scope_globs")):
+                    if g not in combined_globs:
+                        combined_globs.append(g)
+            total_hits += int(rec.get("hits") or 0)
+            max_conf = max(max_conf, float(rec.get("confidence", 0.7)))
+            if blocking is None and rec.get("blocking"):
+                is_blocking = True
+            rec_used = rec.get("last_used")
+            if rec_used and (not latest_used or str(rec_used) > str(latest_used)):
+                latest_used = rec_used
+
+        # If a specific glob was combined with a wildcard, keep all unique globs up to 20
+        updated = dict(keep)
+        if text is not None and text.strip():
+            updated["text"] = text.strip()[:dm.MEMORY_TEXT_MAX]
+        updated["scope_globs"] = _norm_globs(combined_globs)
+        updated["hits"] = total_hits
+        updated["confidence"] = round(min(1.0, max_conf), 3)
+        updated["blocking"] = is_blocking
+        updated["last_used"] = latest_used
+        validated = dm.MemoryEntry.model_validate(updated).model_dump()
+        validated["scope_globs"] = _norm_globs(validated["scope_globs"])
+        store.rset_json(dm.memory_key(repo, keep_id), validated)
+
+        removed_ids: list[str] = []
+        for rec in merged_records:
+            mid = str(rec["id"])
+            if archive_merged:
+                archived = dict(rec)
+                archived["status"] = "archived"
+                store.rset_json(dm.memory_key(repo, mid), archived)
+            else:
+                store.rdelete(dm.memory_key(repo, mid))
+            removed_ids.append(mid)
+
+        return {
+            "kept": validated,
+            "merged_ids": removed_ids,
+            "archived": archive_merged,
+        }
+
+
+def decay_stale_memories(
+    repo: str,
+    *,
+    stale_days: int = 14,
+    decay_step: float = 0.15,
+    archive_below: float = 0.35,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Decay confidence of stale zero-hit non-blocking entries and archive
+    those falling below ``archive_below``."""
+    dm.memory_prefix(repo)
+    now = datetime.now(timezone.utc)
+    decayed: list[dict[str, Any]] = []
+    archived: list[dict[str, Any]] = []
+
+    with store.key_lock(_repo_lock_key(repo)):
+        entries = _load_all_raw(repo)
+        for entry in entries:
+            if entry.get("status") != "active" or entry.get("blocking"):
+                continue
+            hits = int(entry.get("hits") or 0)
+            ref_dt = _parse_iso(entry.get("last_used")) or _parse_iso(entry.get("created_at"))
+            if ref_dt is None:
+                continue
+            age_days = (now - ref_dt).total_seconds() / 86400.0
+            if hits > 0 or age_days < stale_days:
+                continue
+            old_conf = float(entry.get("confidence", 0.7))
+            new_conf = round(max(0.0, old_conf - abs(decay_step)), 3)
+            will_archive = new_conf < archive_below
+            updated = dict(entry)
+            updated["confidence"] = new_conf
+            if will_archive:
+                updated["status"] = "archived"
+            if not dry_run:
+                store.rset_json(dm.memory_key(repo, str(entry["id"])), updated)
+            if will_archive:
+                archived.append(updated)
+            else:
+                decayed.append(updated)
+
+    return {
+        "repo": repo,
+        "dry_run": dry_run,
+        "decayed_count": len(decayed),
+        "archived_count": len(archived),
+        "decayed": decayed,
+        "archived": archived,
+    }

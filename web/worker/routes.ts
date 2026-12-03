@@ -3,6 +3,7 @@
 // the decision daemon, or routes added to the backend later without review.
 
 const SEG = "[A-Za-z0-9_.-]{1,100}";
+const ORG = `/orgs/${SEG}`;
 const REPO = `/repos/${SEG}/${SEG}`;
 const PR = `${REPO}/pulls/[0-9]{1,9}`;
 const MEM_ID = "[A-Za-z0-9_.-]{1,120}";
@@ -38,15 +39,30 @@ const RULES: [Method, string][] = [
   ["GET", `${REPO}/memory/markdown`],
   ["POST", `${REPO}/memory/bootstrap`],
   ["POST", `${REPO}/memory/import`],
+  ["POST", `${REPO}/memory/recall`],
+  ["GET", `${REPO}/memory/hygiene`],
+  ["POST", `${REPO}/memory/merge`],
+  ["POST", `${REPO}/memory/decay`],
   ["PATCH", `${REPO}/memory/${MEM_ID}`],
   ["DELETE", `${REPO}/memory/${MEM_ID}`],
   ["POST", `${REPO}/memory/${MEM_ID}/approve`],
+  ["GET", `${ORG}/memory`],
+  ["POST", `${ORG}/memory`],
+  ["PATCH", `${ORG}/memory/${MEM_ID}`],
+  ["DELETE", `${ORG}/memory/${MEM_ID}`],
+  ["GET", `${REPO}/wiki`],
+  ["PUT", `${REPO}/wiki/settings`],
+  ["POST", `${REPO}/wiki/index`],
+  ["DELETE", `${REPO}/wiki/index`],
+  ["POST", `${REPO}/wiki/ask`],
   ["GET", `${PR}/readiness`],
   ["POST", `${PR}/readiness/recompute`],
   ["GET", `${PR}/findings`],
   ["POST", `${PR}/findings/${FP}/state`],
   ["GET", `${PR}/activity`],
   ["POST", `${PR}/review`],
+  ["POST", `${PR}/fix`],
+  ["GET", `${PR}/fixes`],
 ];
 
 const COMPILED = RULES.map(([method, pattern]) => ({ method, re: new RegExp(`^${pattern}$`) }));
@@ -58,7 +74,7 @@ export function isAllowedRoute(method: string, path: string): boolean {
   return COMPILED.some((r) => r.method === method && r.re.test(path));
 }
 
-/** Calls that run an LLM review or bootstrap can take a while. */
+/** Calls that run an LLM review, wiki indexing, or AI fix can take a while. */
 export function timeoutFor(path: string): number {
-  return /\/(review|bootstrap|recompute)$/.test(path) ? 120_000 : 30_000;
+  return /\/(review|bootstrap|recompute|wiki\/index|wiki\/ask|fix)$/.test(path) ? 120_000 : 30_000;
 }

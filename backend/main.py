@@ -59,6 +59,7 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
     from backend import decision_flow as decision_flow  # type: ignore[no-redef]
 
 try:
+    import autofix as autofix_mod  # AI coding agent fixes (preview / stacked PR / push)
     import chat as chat_mod  # @pr-agent PR thread commands & Q&A
     import datamodel as dm
     import doctor  # config self-check (Redis, durable worker wiring)
@@ -69,7 +70,9 @@ try:
     import merge as merge_mod  # merge-readiness scorer, publisher & PR inbox
     import review as review_mod  # structured multi-pass review engine
     import runtime_settings  # provider/model/keys saved from the desktop app (cloud, Redis-backed)
+    import wiki as wiki_mod  # opt-in per-repo Repo Wiki indexing & Q&A
 except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo root
+    from backend import autofix as autofix_mod  # type: ignore[no-redef]
     from backend import chat as chat_mod  # type: ignore[no-redef]
     from backend import datamodel as dm  # type: ignore[no-redef]
     from backend import doctor as doctor  # type: ignore[no-redef]
@@ -80,6 +83,7 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
     from backend import merge as merge_mod  # type: ignore[no-redef]
     from backend import review as review_mod  # type: ignore[no-redef]
     from backend import runtime_settings as runtime_settings  # type: ignore[no-redef]
+    from backend import wiki as wiki_mod  # type: ignore[no-redef]
 
 try:
     from sandboxes.providers_review import (
@@ -872,6 +876,18 @@ async def _bg_extract_merged_learnings(
         log.warning("merged PR learning extraction failed for %s#%d (%s)", repo, pr_number, type(exc).__name__)
 
 
+async def _bg_refresh_wiki_on_merge(repo: str) -> None:
+    """Refresh Repo Wiki index in the background after a PR merges, ONLY when
+    the repo has explicitly opted in (enabled=True and auto_update_on_merge=True)."""
+    try:
+        settings = await asyncio.to_thread(wiki_mod.get_wiki_settings, repo)
+        if not (settings.get("enabled") and settings.get("auto_update_on_merge")):
+            return
+        await wiki_mod.index_repo(repo, force=False)
+    except Exception as exc:
+        log.warning("wiki auto-refresh on merge failed for %s (%s)", repo, type(exc).__name__)
+
+
 async def _drafts_allowed_for_repo(repo: str, base_ref: str) -> bool:
     """Consult cached or base-branch `.pragent.yaml` `auto_review.drafts` (defaults to False)."""
     if not dm.valid_repo(repo):
@@ -1028,6 +1044,7 @@ async def _bg_handle_chat_mention(
             sender_is_bot=sender_is_bot,
             trigger_review_fn=_trigger_review,
             recompute_readiness_fn=_recompute_readiness,
+            autofix_mode=str(agent_cfg.get("autofix") or "suggest"),
         )
     except Exception as exc:
         log.warning("chat mention handler failed for %s#%d (%s)", repo, pr_number, type(exc).__name__)
@@ -1557,6 +1574,10 @@ async def github_webhook(request: Request, tasks: BackgroundTasks) -> JSONRespon
                 repo_agent = await _find_repo_agent(repo_raw)
                 if repo_agent is None or repo_agent.get("memory_enabled", True):
                     tasks.add_task(_bg_extract_merged_learnings, repo_raw, closed_pr_num, base_ref_closed, repo_agent)
+                # Repo Wiki auto-refresh: strictly opt-in per repo
+                wiki_cfg = await asyncio.to_thread(wiki_mod.get_wiki_settings, repo_raw)
+                if wiki_cfg.get("enabled") and wiki_cfg.get("auto_update_on_merge"):
+                    tasks.add_task(_bg_refresh_wiki_on_merge, repo_raw)
 
     sender = payload.get("sender")
     if isinstance(sender, dict) and sender.get("type") == "Bot":
@@ -2663,6 +2684,7 @@ class MemoryCreateBody(BaseModel):
 class MemoryUpdateBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
+    kind: dm.MemoryKind | None = None
     text: str | None = Field(default=None, min_length=1, max_length=dm.MEMORY_TEXT_MAX)
     scope_globs: list[str] | None = Field(default=None, max_length=20)
     blocking: bool | None = None
@@ -2738,6 +2760,104 @@ def get_repo_memory_markdown(owner: str, name: str, request: Request) -> dict[st
     _require_auth(request)
     repo = _require_repo(owner, name)
     return {"repo": repo, "markdown": memory_mod.render_memory_markdown(repo)}
+
+
+class MemoryRecallBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    changed_paths: list[str] = Field(default_factory=list, max_length=200)
+    diff_text: str = Field(default="", max_length=50_000)
+    max_chars: int = Field(default=6000, ge=200, le=20_000)
+    include_pending: bool = False
+    include_org: bool = True
+
+
+class MemoryMergeBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    keep_id: str = Field(min_length=1, max_length=64)
+    merge_ids: list[str] = Field(min_length=1, max_length=20)
+    text: str | None = Field(default=None, max_length=dm.MEMORY_TEXT_MAX)
+    scope_globs: list[str] | None = Field(default=None, max_length=20)
+    blocking: bool | None = None
+    archive_merged: bool = True
+
+
+class MemoryDecayBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    stale_days: int = Field(default=14, ge=1, le=365)
+    decay_step: float = Field(default=0.15, ge=0.01, le=0.9)
+    archive_below: float = Field(default=0.35, ge=0.0, le=0.95)
+    dry_run: bool = False
+
+
+@app.post("/repos/{owner}/{name}/memory/recall")
+def simulate_repo_memory_recall(
+    owner: str, name: str, body: MemoryRecallBody, request: Request
+) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    return memory_mod.simulate_retrieval(
+        repo,
+        body.changed_paths,
+        body.diff_text,
+        max_chars=body.max_chars,
+        include_pending=body.include_pending,
+        include_org=body.include_org,
+    )
+
+
+@app.get("/repos/{owner}/{name}/memory/hygiene")
+def get_repo_memory_hygiene(
+    owner: str,
+    name: str,
+    request: Request,
+    stale_days: int = Query(default=14, ge=1, le=365),
+    overlap_threshold: float = Query(default=0.45, ge=0.1, le=0.95),
+) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    return memory_mod.analyze_hygiene(
+        repo, stale_days=stale_days, overlap_threshold=overlap_threshold
+    )
+
+
+@app.post("/repos/{owner}/{name}/memory/merge")
+def merge_repo_memories(
+    owner: str, name: str, body: MemoryMergeBody, request: Request
+) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    try:
+        return memory_mod.merge_memories(
+            repo,
+            body.keep_id,
+            body.merge_ids,
+            text=body.text,
+            scope_globs=body.scope_globs,
+            blocking=body.blocking,
+            archive_merged=body.archive_merged,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.post("/repos/{owner}/{name}/memory/decay")
+def decay_repo_memories(
+    owner: str, name: str, body: MemoryDecayBody, request: Request
+) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    return memory_mod.decay_stale_memories(
+        repo,
+        stale_days=body.stale_days,
+        decay_step=body.decay_step,
+        archive_below=body.archive_below,
+        dry_run=body.dry_run,
+    )
 
 
 @app.patch("/repos/{owner}/{name}/memory/{mem_id}")
@@ -3139,6 +3259,218 @@ def get_analytics(
         },
         "runs": run_counts,
     }
+
+
+# ---------------------------------------------------------------------------
+# Org-wide shared memory routes
+# ---------------------------------------------------------------------------
+
+
+def _require_org(org: str) -> str:
+    if not dm.valid_org(org):
+        raise HTTPException(status_code=400, detail="invalid organization name")
+    return org
+
+
+@app.get("/orgs/{org}/memory")
+def get_org_memory(
+    org: str,
+    request: Request,
+    status: str | None = Query(default=None),
+    kind: str | None = Query(default=None),
+) -> dict[str, Any]:
+    _require_auth(request)
+    clean_org = _require_org(org)
+    items = memory_mod.list_org_memories(clean_org, status=status or None, kind=kind or None)
+    return {"org": clean_org, "items": items}
+
+
+@app.post("/orgs/{org}/memory")
+def create_org_memory(org: str, body: MemoryCreateBody, request: Request) -> dict[str, Any]:
+    _require_auth(request)
+    clean_org = _require_org(org)
+    if body.id is not None and str(body.id).strip():
+        raise HTTPException(status_code=422, detail="id cannot be supplied when creating a memory entry")
+    payload = body.model_dump(exclude={"id"})
+    payload["source"] = "manual"
+    try:
+        return memory_mod.add_org_memory(clean_org, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@app.patch("/orgs/{org}/memory/{mem_id}")
+def patch_org_memory(
+    org: str, mem_id: str, body: MemoryUpdateBody, request: Request
+) -> dict[str, Any]:
+    _require_auth(request)
+    clean_org = _require_org(org)
+    clean_id = _require_mem_id(mem_id)
+    patch = body.model_dump(exclude_none=True)
+    try:
+        updated = memory_mod.update_org_memory(clean_org, clean_id, patch)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    if updated is None:
+        raise HTTPException(status_code=404, detail="org memory entry not found")
+    return updated
+
+
+@app.delete("/orgs/{org}/memory/{mem_id}")
+def delete_org_memory_route(org: str, mem_id: str, request: Request) -> dict[str, Any]:
+    _require_auth(request)
+    clean_org = _require_org(org)
+    clean_id = _require_mem_id(mem_id)
+    if not memory_mod.delete_org_memory(clean_org, clean_id):
+        raise HTTPException(status_code=404, detail="org memory entry not found")
+    return {"deleted": True}
+
+
+# ---------------------------------------------------------------------------
+# Repo Wiki routes (strictly opt-in per repository)
+# ---------------------------------------------------------------------------
+
+
+class WikiSettingsBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    enabled: bool | None = None
+    auto_update_on_merge: bool | None = None
+    drift_alerts: bool | None = None
+    sync_policy_changes: bool | None = None
+    cadence: Literal["every_merge", "daily", "weekly"] | None = None
+    ignored_paths: list[str] | str | None = None
+
+
+class WikiIndexBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    force: bool = False
+
+
+class WikiAskBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    question: str = Field(min_length=1, max_length=1000)
+
+
+@app.get("/repos/{owner}/{name}/wiki")
+def get_repo_wiki(owner: str, name: str, request: Request) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    return wiki_mod.get_wiki_state(repo)
+
+
+@app.put("/repos/{owner}/{name}/wiki/settings")
+def put_repo_wiki_settings(
+    owner: str, name: str, body: WikiSettingsBody, request: Request
+) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    patch = body.model_dump(exclude_none=True)
+    updated = wiki_mod.update_wiki_settings(repo, patch)
+    return {"repo": repo, "settings": updated, "has_index": wiki_mod.get_wiki_index(repo) is not None}
+
+
+@app.post("/repos/{owner}/{name}/wiki/index")
+async def trigger_repo_wiki_index(
+    owner: str,
+    name: str,
+    request: Request,
+    body: WikiIndexBody = Body(default_factory=WikiIndexBody),
+) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    await asyncio.to_thread(runtime_settings.refresh)
+    try:
+        index = await wiki_mod.index_repo(repo, force=body.force)
+        return {"repo": repo, "index": index}
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/repos/{owner}/{name}/wiki/index")
+def delete_repo_wiki_index(owner: str, name: str, request: Request) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    cleared = wiki_mod.clear_wiki_index(repo)
+    return {"repo": repo, "cleared": cleared}
+
+
+@app.post("/repos/{owner}/{name}/wiki/ask")
+async def ask_repo_wiki(
+    owner: str, name: str, body: WikiAskBody, request: Request
+) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    await asyncio.to_thread(runtime_settings.refresh)
+    try:
+        return await wiki_mod.ask_wiki(repo, body.question)
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+# ---------------------------------------------------------------------------
+# AI Coding Agent Fix routes ("Fix-It-For-Me")
+# ---------------------------------------------------------------------------
+
+
+class PullFixBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    fingerprints: list[str] = Field(default_factory=list, max_length=50)
+    scope: Literal["single", "all-critical", "all-major", "all", "instruction"] = "single"
+    instruction: str = Field(default="", max_length=2000)
+    mode: Literal["auto", "preview", "suggest", "stacked", "push"] = "preview"
+    author: str | None = Field(default=None, max_length=80)
+
+
+@app.post("/repos/{owner}/{name}/pulls/{pr_number}/fix")
+async def run_pull_ai_fix(
+    owner: str,
+    name: str,
+    pr_number: int,
+    request: Request,
+    body: PullFixBody = Body(default_factory=PullFixBody),
+) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    pr_num = _require_pr_number(pr_number)
+    await asyncio.to_thread(runtime_settings.refresh)
+
+    resolved_mode: dm.FixMode
+    if body.mode == "auto":
+        agent = await _find_repo_agent(repo)
+        agent_autofix = str((agent or {}).get("autofix") or "suggest")
+        resolved_mode = (
+            agent_autofix if agent_autofix in ("stacked", "push", "suggest") else "preview"
+        )  # type: ignore[assignment]
+    else:
+        resolved_mode = body.mode  # type: ignore[assignment]
+
+    return await autofix_mod.run_pr_fix(
+        repo,
+        pr_num,
+        fingerprints=body.fingerprints or None,
+        scope=body.scope,
+        instruction=body.instruction,
+        mode=resolved_mode,
+        author=body.author,
+    )
+
+
+@app.get("/repos/{owner}/{name}/pulls/{pr_number}/fixes")
+def list_pull_ai_fixes(
+    owner: str, name: str, pr_number: int, request: Request
+) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    pr_num = _require_pr_number(pr_number)
+    return {"repo": repo, "pr_number": pr_num, "items": autofix_mod.list_fix_runs(repo, pr_num)}
 
 
 # Decision layer routes: /autonomy, /daemon/*, /decisions/*
