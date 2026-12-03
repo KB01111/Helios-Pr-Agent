@@ -58,8 +58,8 @@ describe("FallbackLlmClient", () => {
     const chain = buildProviderChain(baseEnv());
     expect(chain.map((c) => [c.slot, c.model, c.reasoningEffort, c.maxOutputTokens])).toEqual([
       ["opencode-go", "deepseek-v4.1-flash", "high", 8192],
-      ["openrouter", "deepseek/deepseek-v4.1-flash-1017", "low", 8192],
-      ["openrouter-free", "openrouter/free", "low", 8192],
+      ["openrouter", "deepseek/deepseek-v4.1-flash-1017", "low", 4096],
+      ["openrouter-free", "openrouter/free", "low", 4096],
     ]);
   });
 
@@ -120,6 +120,28 @@ describe("FallbackLlmClient", () => {
     expect(fallbackChat).not.toHaveBeenCalled();
     expect(client.failovers).toHaveLength(0);
     expect(client.activeState.slot).toBe("opencode-go");
+  });
+
+  it("retries a truncated stream even when the provider omitted usage data", async () => {
+    const chain = buildProviderChain(baseEnv());
+    const truncated = new CompletionLengthError();
+    const primaryChat = vi
+      .fn()
+      .mockRejectedValueOnce(truncated)
+      .mockResolvedValueOnce({ content: '{"summary":"ok"}' });
+    const downgradeReasoningEffort = vi.fn(() => "low");
+
+    const factory = vi.fn((cfg) => ({
+      chatCompletion: cfg.slot === "opencode-go" ? primaryChat : vi.fn(),
+      chatWithTools: cfg.slot === "opencode-go" ? primaryChat : vi.fn(),
+      ...(cfg.slot === "opencode-go" ? { downgradeReasoningEffort } : {}),
+    }));
+
+    const client = new FallbackLlmClient(chain, factory);
+    await expect(client.chatCompletion("sys", "user", true)).resolves.toEqual({ content: '{"summary":"ok"}' });
+    expect(primaryChat).toHaveBeenCalledTimes(2);
+    expect(downgradeReasoningEffort).toHaveBeenCalledOnce();
+    expect(client.failovers).toHaveLength(0);
   });
 
   it("fails over when the provider cannot lower reasoning any further", async () => {
