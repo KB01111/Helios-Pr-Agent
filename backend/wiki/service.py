@@ -196,6 +196,10 @@ def update_wiki_settings(repo: str, patch: dict[str, Any]) -> dict[str, Any]:
             merged["enabled"] = False
         validated = dm.WikiSettings.model_validate(merged).model_dump()
         store.rset_json(key, validated)
+        if validated.get("ignored_paths") != current.get("ignored_paths"):
+            # The old index may contain paths the user just excluded. Drop it
+            # so indexing and Q&A cannot serve that stale snapshot.
+            store.rdelete(dm.wiki_index_key(repo))
         return validated
 
 
@@ -284,13 +288,20 @@ async def _fetch_file_text(
     path: str,
     ref: str,
     headers: dict[str, str],
+    *,
+    blob_sha: str | None = None,
 ) -> str | None:
     try:
-        resp = await http.get(
-            f"{GITHUB_API}/repos/{repo}/contents/{path}",
-            params={"ref": ref} if ref else None,
-            headers=headers,
-        )
+        if blob_sha:
+            # Read the exact blob from the indexed tree instead of asking for
+            # the current branch tip, which may have advanced meanwhile.
+            resp = await http.get(f"{GITHUB_API}/repos/{repo}/git/blobs/{blob_sha}", headers=headers)
+        else:
+            resp = await http.get(
+                f"{GITHUB_API}/repos/{repo}/contents/{path}",
+                params={"ref": ref} if ref else None,
+                headers=headers,
+            )
         if resp.status_code != 200:
             return None
         data = resp.json()
@@ -425,6 +436,11 @@ async def index_repo(
         tree_payload = tree_resp.json() if isinstance(tree_resp.json(), dict) else {}
         indexed_sha = str(tree_payload.get("sha") or "")
         raw_tree = tree_payload.get("tree") if isinstance(tree_payload.get("tree"), list) else []
+        blob_shas = {
+            str(item.get("path") or "").strip(): str(item.get("sha") or "")
+            for item in raw_tree
+            if isinstance(item, dict) and item.get("type") == "blob" and item.get("path")
+        }
 
         # If unchanged and not forced, return cached index
         existing = get_wiki_index(repo)
@@ -433,6 +449,7 @@ async def index_repo(
             and existing
             and indexed_sha
             and existing.get("indexed_sha") == indexed_sha
+            and existing.get("ignored_paths") == ignored_paths
             and existing.get("status") == "ready"
         ):
             return {**existing, "unchanged": True}
@@ -495,7 +512,7 @@ async def index_repo(
                 for m in active_memories
                 if any(
                     _glob_matches(sample_p, g)
-                    for sample_p in files[:12]
+                    for sample_p in files
                     for g in (m.get("scope_globs") or ["**"])
                     if g not in ("**", "*")
                 )
@@ -520,7 +537,9 @@ async def index_repo(
         for candidate in _KEY_FILE_CANDIDATES:
             if candidate not in blob_set:
                 continue
-            content = await _fetch_file_text(http, repo, candidate, branch, headers)
+            content = await _fetch_file_text(
+                http, repo, candidate, branch, headers, blob_sha=blob_shas.get(candidate)
+            )
             if content is None:
                 continue
             key_files_found.append(candidate)
@@ -602,6 +621,7 @@ async def index_repo(
             "status": "ready",
             "branch": branch,
             "indexed_sha": indexed_sha,
+            "ignored_paths": ignored_paths,
             "indexed_at": _now_iso(),
             "file_count": len(blobs),
             "ignored_count": ignored_count,
@@ -665,8 +685,16 @@ async def ask_wiki(
                     "badge": mod.get("primary_language") or "module",
                 })
 
-    # Match repo & org memories
-    for m in memories + [{**om, "inherited_org": org} for om in org_memories]:
+    # Match repo & org memories. Repository rules override identical inherited
+    # org rules, matching live recall precedence.
+    repo_rule_texts = {
+        memory_service._norm_dedupe_text(str(m.get("text") or "")) for m in memories
+    }
+    inherited_org_memories = [
+        om for om in org_memories
+        if memory_service._norm_dedupe_text(str(om.get("text") or "")) not in repo_rule_texts
+    ]
+    for m in memories + [{**om, "inherited_org": org} for om in inherited_org_memories]:
         hay = f"{m.get('text', '')} {' '.join(m.get('scope_globs') or [])} {m.get('kind', '')}".lower()
         hits = sum(1 for t in q_tokens if t in hay)
         if hits > 0:

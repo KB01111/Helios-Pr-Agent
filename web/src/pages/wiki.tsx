@@ -29,7 +29,7 @@ import {
   Stack,
   Warning,
 } from "@phosphor-icons/react";
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { PageTitle } from "@/components/page";
 import {
   Badge,
@@ -457,126 +457,6 @@ interface QaAnswer {
   matches: { label: string; detail: string; section: WikiSectionId; badge?: string }[];
 }
 
-function answerWikiQuestion(question: string, repo: string, bundle: WikiDataBundle): QaAnswer {
-  const q = question.trim().toLowerCase();
-  const tokens = q
-    .replace(/[^a-z0-9_./-]+/g, " ")
-    .split(/\s+/)
-    .filter((t) => t.length >= 2 && !["what", "how", "are", "the", "for", "this", "repo", "with", "does", "about", "there", "show"].includes(t));
-
-  const matches: QaAnswer["matches"] = [];
-  const items = bundle.memory?.items ?? [];
-
-  // Score memory items
-  const scoredMemory = items
-    .map((m) => {
-      const hay = `${m.text} ${m.scope_globs.join(" ")} ${m.kind} ${m.source}`.toLowerCase();
-      let score = 0;
-      for (const tok of tokens) {
-        if (hay.includes(tok)) score += 3;
-      }
-      if (q.includes("incident") || q.includes("gotcha") || q.includes("bug")) {
-        if (m.kind === "incident") score += 4;
-      }
-      if (q.includes("rule") || q.includes("convention") || q.includes("fact")) {
-        if (m.kind === "learning" || m.kind === "repo_fact") score += 2;
-      }
-      if (q.includes("block") && m.blocking) score += 4;
-      return { item: m, score };
-    })
-    .filter((x) => x.score > 0)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 4);
-
-  for (const { item } of scoredMemory) {
-    matches.push({
-      label: item.scope_globs.join(", "),
-      detail: item.text,
-      section: item.kind === "incident" ? "incidents" : "conventions",
-      badge: item.blocking ? "blocking" : item.kind.replace("_", " "),
-    });
-  }
-
-  // Check policy/config queries
-  if (/(policy|config|yaml|gate|threshold|profile|merge|check|review)/.test(q) && bundle.config) {
-    const cfg = bundle.config.config;
-    const summaryBits = Object.entries(cfg)
-      .slice(0, 4)
-      .map(([k, v]) => `${k}: ${typeof v === "object" ? JSON.stringify(v) : String(v)}`)
-      .join(" · ");
-    matches.push({
-      label: bundle.config.source === "repo" ? ".pragent.yaml (repo)" : "Agent defaults",
-      detail: summaryBits || "Default repository review configuration is active.",
-      section: "policy",
-      badge: "policy",
-    });
-  }
-
-  // Check analytics / recurring findings queries
-  if (/(recurring|issue|finding|hotspot|category|score|readiness|signal|health|stack|language|framework)/.test(q)) {
-    const topCats = Object.entries(bundle.analytics?.findings.by_category ?? {})
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 3);
-    if (topCats.length) {
-      matches.push({
-        label: "Top finding categories",
-        detail: topCats.map(([c, n]) => `${c} (${n})`).join(", "),
-        section: "incidents",
-        badge: "analytics",
-      });
-    }
-    const langs = bundle.memory?.profile?.languages ?? [];
-    const fws = bundle.memory?.profile?.frameworks ?? [];
-    if (langs.length || fws.length) {
-      matches.push({
-        label: "Detected tech stack",
-        detail: [...langs, ...fws].join(", "),
-        section: "overview",
-        badge: "stack",
-      });
-    }
-  }
-
-  // Check PR queries
-  if (/(pr|pull|recent|open|merge|change|activity)/.test(q) && bundle.pulls.length) {
-    for (const pr of bundle.pulls.slice(0, 3)) {
-      matches.push({
-        label: `PR #${pr.number} (${pr.state})`,
-        detail: `${pr.title} — ${pr.head_ref} -> ${pr.base_ref} by @${pr.author}`,
-        section: "changelog",
-        badge: pr.draft ? "draft" : pr.state,
-      });
-    }
-  }
-
-  // Fallback keyword match on PR titles
-  if (!matches.length && tokens.length) {
-    for (const pr of bundle.pulls) {
-      const hay = `${pr.title} ${pr.head_ref} ${pr.author}`.toLowerCase();
-      if (tokens.some((t) => hay.includes(t))) {
-        matches.push({
-          label: `PR #${pr.number}`,
-          detail: pr.title,
-          section: "changelog",
-          badge: pr.state,
-        });
-      }
-      if (matches.length >= 3) break;
-    }
-  }
-
-  const summary = matches.length
-    ? `Found ${matches.length} grounded reference${matches.length === 1 ? "" : "s"} across ${repo}'s live memory, config, and PR stream.`
-    : `No direct keyword hits in ${repo}'s loaded memory or PRs yet. Try running "Sync repo facts" or ask about policy, open PRs, or recurring findings.`;
-
-  return {
-    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-    question,
-    summary,
-    matches: matches.slice(0, 5),
-  };
-}
-
 export default function WikiPage() {
   const api = useApi();
   const [repoParam, setRepoParam] = useSearchParam("repo");
@@ -705,6 +585,16 @@ function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | nul
   const [ignoredPathsInput, setIgnoredPathsInput] = useState(
     "dist/**, build/**, node_modules/**, .venv/**, target/**, **/*.lock, docs/generated/**",
   );
+  const settingsInitialized = useRef(false);
+
+  // Seed the enable form from the repository's saved settings (including when
+  // the wiki is currently disabled) so re-enabling preserves custom exclusions.
+  useEffect(() => {
+    if (!wikiQ.data || settingsInitialized.current) return;
+    settingsInitialized.current = true;
+    setAutoUpdateOnMerge(Boolean(wikiQ.data.settings.auto_update_on_merge));
+    setIgnoredPathsInput(wikiQ.data.settings.ignored_paths.join(", "));
+  }, [wikiQ.data]);
 
   if (wikiQ.loading && !wikiQ.data) {
     return <Spinner label={`Checking Repo Wiki status for ${repo}…`} />;
@@ -721,7 +611,7 @@ function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | nul
       .split(/[,\n]+/)
       .map((s) => s.trim())
       .filter(Boolean);
-    const saved = await run(
+    await run(
       indexImmediately ? "enable-and-index" : "enable",
       async () => {
         await api.saveWikiSettings(repo, {
@@ -738,7 +628,9 @@ function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | nul
         ? `Enabled Repo Wiki and indexed ${repo}`
         : `Enabled Repo Wiki for ${repo}`,
     );
-    if (saved) await wikiQ.reload();
+    // Settings may have been saved even when the subsequent index call failed;
+    // always re-read so the UI reflects the persisted enabled state.
+    await wikiQ.reload();
   };
 
   if (!enabled) {
@@ -1096,28 +988,22 @@ function WikiWorkspaceContent({
     const text = (promptText ?? qaInput).trim();
     if (!text) return;
     if (!promptText) setQaInput("");
-    try {
-      const res = await run("ask", () => api.askWiki(repo, text));
-      if (res) {
-        const ans: QaAnswer = {
-          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          question: text,
-          summary: res.answer,
-          matches: res.references.map((r) => ({
-            label: r.label,
-            detail: r.detail,
-            section: (WIKI_SECTIONS.some((s) => s.id === r.section) ? r.section : "overview") as WikiSectionId,
-            badge: r.badge,
-          })),
-        };
-        setQaHistory((prev) => [ans, ...prev].slice(0, 6));
-        return;
-      }
-    } catch {
-      /* fallback to local search */
-    }
-    const fallback = answerWikiQuestion(text, repo, bundle);
-    setQaHistory((prev) => [fallback, ...prev].slice(0, 6));
+    const res = await run("ask", () => api.askWiki(repo, text));
+    // A failed/refused request must surface as an error, not as a locally
+    // synthesized successful answer.
+    if (!res) return;
+    const ans: QaAnswer = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      question: text,
+      summary: res.answer,
+      matches: res.references.map((r) => ({
+        label: r.label,
+        detail: r.detail,
+        section: (WIKI_SECTIONS.some((s) => s.id === r.section) ? r.section : "overview") as WikiSectionId,
+        badge: r.badge,
+      })),
+    };
+    setQaHistory((prev) => [ans, ...prev].slice(0, 6));
   };
 
   if (q.loading && !q.data) {
@@ -1140,7 +1026,10 @@ function WikiWorkspaceContent({
             </option>
           ))}
         </Select>
-        <Button size="sm" variant="primary" busy={busy === "sync"} onClick={syncRepoFacts}>
+        <Button size="sm" variant="primary" busy={busy === "index"} onClick={() => void runIndex(true)}>
+          <Sparkle /> {wikiIndex ? "Re-index" : "Index"}
+        </Button>
+        <Button size="sm" variant="outline" busy={busy === "sync"} onClick={syncRepoFacts}>
           <ArrowsClockwise /> Sync facts
         </Button>
         <Button size="sm" variant="outline" onClick={() => setRightRailOpen((v) => !v)}>

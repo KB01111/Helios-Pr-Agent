@@ -25,7 +25,7 @@ import {
   UploadSimple,
   Warning,
 } from "@phosphor-icons/react";
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { PageTitle } from "@/components/page";
 import {
   Badge,
@@ -252,7 +252,10 @@ function OrgSharedMemory({
     return done;
   };
 
-  const items = q.data?.items ?? [];
+  // useQuery keeps the previous org's data while the new org loads; never
+  // render or mutate another organization's rules under the active selector.
+  const orgData = q.data?.org === activeOrg ? q.data : null;
+  const items = orgData?.items ?? [];
 
   return (
     <div className="grid gap-5">
@@ -310,7 +313,7 @@ function OrgSharedMemory({
             badge={<Badge tone="info" className="font-mono tabular-nums">{items.length}</Badge>}
             padded={false}
           >
-            {q.loading && !q.data ? (
+            {q.loading && !orgData ? (
               <div className="p-6">
                 <Spinner label={`Loading org rules for ${activeOrg}…`} />
               </div>
@@ -386,19 +389,24 @@ function OrgSharedMemory({
               onSubmit={(e) => {
                 e.preventDefault();
                 if (!text.trim()) return;
+                const submittedText = text.trim();
                 const scope_globs = globs.split(",").map((g) => g.trim()).filter(Boolean);
                 void act(
                   "org-add",
                   () =>
                     api.addOrgMemory(activeOrg, {
                       kind,
-                      text: text.trim(),
+                      text: submittedText,
                       scope_globs: scope_globs.length ? scope_globs : ["**"],
                       blocking,
                       confidence: 0.9,
                     }),
                   `Saved org-wide rule for ${activeOrg}`,
-                ).then((done) => done && setText(""));
+                ).then((done) => {
+                  // Do not clear text the user typed for a different request
+                  // or organization while this save was in flight.
+                  if (done) setText((current) => (current.trim() === submittedText ? "" : current));
+                });
               }}
             >
               <Field label="Organization rule">
@@ -483,6 +491,8 @@ function RepoMemory({ repo }: { repo: string }) {
   const [importOpen, setImportOpen] = useState(false);
   const [importJson, setImportJson] = useState("");
   const [mdPreview, setMdPreview] = useState<string | null>(null);
+  // Bumped after every memory mutation so the hygiene panel reloads its own query.
+  const [memoryVersion, setMemoryVersion] = useState(0);
 
   // Clear stale selections when switching status tabs or repo
   useEffect(() => {
@@ -491,7 +501,10 @@ function RepoMemory({ repo }: { repo: string }) {
 
   const act = async <T,>(key: string, fn: () => Promise<T>, ok: string) => {
     const done = (await run(key, fn, ok)) !== undefined;
-    if (done) await q.reload();
+    if (done) {
+      await q.reload();
+      setMemoryVersion((v) => v + 1);
+    }
     return done;
   };
 
@@ -997,6 +1010,7 @@ function RepoMemory({ repo }: { repo: string }) {
       {mode === "hygiene" && (
         <HygieneRadar
           repo={repo}
+          refreshKey={memoryVersion}
           busy={busy}
           onEdit={(entry) => setEditing(entry)}
           onArchive={(entry) => void act(`ar:${entry.id}`, () => api.patchMemory(repo, entry.id, { status: "archived" }), "Archived")}
@@ -1233,6 +1247,7 @@ function RecallSimulator({
   const [result, setResult] = useState<MemoryRecallResult | null>(null);
   const [simError, setSimError] = useState<string | null>(null);
   const [simLoading, setSimLoading] = useState(false);
+  const requestSeq = useRef(0);
 
   const samplePaths = useMemo(() => {
     const out = new Set<string>();
@@ -1262,13 +1277,17 @@ function RecallSimulator({
   );
 
   const runSimulation = async (overridePath?: string) => {
-    const paths = overridePath
-      ? [overridePath]
-      : effectivePaths;
-    if (!paths.length && !snippet.trim()) {
+    const paths = overridePath ? [overridePath] : effectivePaths;
+    // Production recall only fires for changed paths; a snippet alone is not
+    // an exact simulation.
+    if (!paths.length) {
+      requestSeq.current += 1;
       setResult(null);
+      setSimError(null);
+      setSimLoading(false);
       return;
     }
+    const seq = ++requestSeq.current;
     setSimLoading(true);
     setSimError(null);
     try {
@@ -1278,23 +1297,30 @@ function RecallSimulator({
         include_pending: includePending,
         include_org: includeOrg,
       });
-      setResult(out);
+      if (seq === requestSeq.current) setResult(out);
     } catch (err) {
-      setSimError((err as Error).message);
+      if (seq === requestSeq.current) setSimError((err as Error).message);
     } finally {
-      setSimLoading(false);
+      if (seq === requestSeq.current) setSimLoading(false);
     }
   };
 
   useEffect(() => {
-    if (!effectivePaths.length && !snippet.trim()) {
+    if (!effectivePaths.length) {
+      requestSeq.current += 1;
       setResult(null);
+      setSimError(null);
+      setSimLoading(false);
       return;
     }
     const timer = window.setTimeout(() => {
       void runSimulation();
     }, 280);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      // Invalidate any response for this input as soon as it is superseded.
+      requestSeq.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [repo, filePath, snippet, includePending, includeOrg]);
 
@@ -1310,12 +1336,12 @@ function RecallSimulator({
         badge={<StatusPill tone="success">Live engine</StatusPill>}
       >
         <div className="grid gap-4">
-          <Field label="Changed file path(s)" hint="Comma- or newline-separated paths to match against scope_globs.">
-            <Input
+          <Field label="Changed file path(s) (required)" hint="Comma- or newline-separated paths to match against scope_globs.">
+            <Textarea
               value={filePath}
               onChange={(e) => setFilePath(e.target.value)}
               placeholder="e.g. src/auth/jwt.ts"
-              className="font-mono text-xs"
+              className="min-h-20 font-mono text-xs"
             />
           </Field>
 
@@ -1371,7 +1397,7 @@ function RecallSimulator({
         description={
           result
             ? `${includedCount} of ${result.candidate_count} candidate rule${result.candidate_count === 1 ? "" : "s"} would inject into the reviewer prompt.`
-            : "Enter a file path or paste a diff snippet on the left to simulate exact backend recall."
+            : "Enter at least one changed file path on the left to simulate exact backend recall."
         }
         icon={<FileMagnifyingGlass />}
         badge={
@@ -1389,14 +1415,14 @@ function RecallSimulator({
           <div className="p-4">
             <ErrorBox error={simError} onRetry={() => void runSimulation()} />
           </div>
-        ) : !effectivePaths.length && !snippet.trim() ? (
-          <Empty title="Ready to test rule recall" icon={<Flask />}>
-            Pick one of the sample file paths on the left or type any path from <span className="font-mono">{repo}</span> to preview exact backend
-            scoring, org rule inheritance, and prompt budget usage.
+        ) : !effectivePaths.length ? (
+          <Empty title="Add a changed file path to test recall" icon={<Flask />}>
+            Exact recall requires at least one changed path. Pick a sample path on the left or type any path from{" "}
+            <span className="font-mono">{repo}</span>; the optional snippet then boosts matching rules.
           </Empty>
         ) : matches.length === 0 ? (
           <Empty title="No memory rules matched this input" icon={<FileMagnifyingGlass />}>
-            No active{includePending ? " or pending" : ""} rules matched <code>{filePath || "your snippet"}</code>.
+            No active{includePending ? " or pending" : ""} rules matched <code>{filePath}</code>.
           </Empty>
         ) : (
           <ul className="divide-y divide-border/70">
@@ -1450,6 +1476,7 @@ function RecallSimulator({
 
 function HygieneRadar({
   repo,
+  refreshKey,
   busy,
   onEdit,
   onArchive,
@@ -1457,6 +1484,7 @@ function HygieneRadar({
   onReload,
 }: {
   repo: string;
+  refreshKey: number;
   busy: string | null;
   onEdit: (m: MemoryEntry) => void;
   onArchive: (m: MemoryEntry) => void;
@@ -1465,7 +1493,7 @@ function HygieneRadar({
 }) {
   const api = useApi();
   const { busy: hBusy, run } = useAction();
-  const hq = useQuery<MemoryHygieneReport>(() => api.memoryHygiene(repo, 14), [repo]);
+  const hq = useQuery<MemoryHygieneReport>(() => api.memoryHygiene(repo, 14), [repo, refreshKey]);
 
   const mergePair = async (a: MemoryEntry, b: MemoryEntry) => {
     const out = await run(
@@ -1498,6 +1526,10 @@ function HygieneRadar({
   const pruningCandidates = [
     ...new Map([...report.low_confidence, ...report.stale_entries].map((m) => [m.id, m])).values(),
   ];
+  // Decay only touches active, non-blocking, zero-hit entries at least 14 days old.
+  const decayableCount = report.stale_entries.filter(
+    (m) => m.status === "active" && !m.blocking && m.hits === 0 && m.age_days >= 14,
+  ).length;
 
   return (
     <div className="grid gap-5">
@@ -1626,9 +1658,9 @@ function HygieneRadar({
           icon={<ShieldWarning />}
           badge={<Badge tone={pruningCandidates.length ? "info" : "success"}>{pruningCandidates.length}</Badge>}
           actions={
-            report.stale_entries.length > 0 ? (
+            decayableCount > 0 ? (
               <Button size="xs" variant="outline" busy={hBusy === "decay"} onClick={() => void runDecay()}>
-                Decay stale ({report.stale_entries.length})
+                Decay stale ({decayableCount})
               </Button>
             ) : undefined
           }
@@ -1692,6 +1724,7 @@ function EditMemoryDialog({
   const [kind, setKind] = useState<MemoryEntry["kind"]>(entry.kind);
   const [globs, setGlobs] = useState(entry.scope_globs.join(", "));
   const [confidence, setConfidence] = useState(() => normalizeConfidence(entry.confidence));
+  const [confidenceTouched, setConfidenceTouched] = useState(false);
   const [blocking, setBlocking] = useState(entry.blocking);
 
   return (
@@ -1709,7 +1742,9 @@ function EditMemoryDialog({
             text: text.trim(),
             kind,
             scope_globs: scope_globs.length ? scope_globs : ["**"],
-            confidence: Math.round(confidence) / 100,
+            // Only send confidence when the slider was actually moved; a
+            // text-only edit must not round 0.599 up to 0.60.
+            ...(confidenceTouched ? { confidence: Math.round(confidence) / 100 } : {}),
             blocking,
           });
         }}
@@ -1736,7 +1771,10 @@ function EditMemoryDialog({
               min={0}
               max={100}
               value={confidence}
-              onChange={(e) => setConfidence(Number(e.target.value))}
+              onChange={(e) => {
+                setConfidence(Number(e.target.value));
+                setConfidenceTouched(true);
+              }}
               className="flex-1 accent-primary"
             />
             <span className="w-10 text-right font-mono text-xs font-semibold tabular-nums text-foreground">{confidence}%</span>

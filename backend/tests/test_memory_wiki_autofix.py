@@ -370,7 +370,8 @@ async def test_autofix_preview_stacked_push_and_fork_guard():
     assert "+    return a + b" in prev_res["diff"]
     assert created_prs == []
 
-    # 3. Stacked mode creates branch, commits, opens stacked PR, and resolves finding
+    # 3. Stacked mode creates branch, commits, and opens a stacked PR, but the
+    # original finding stays open until that PR is merged and re-reviewed.
     async with httpx.AsyncClient(transport=httpx.MockTransport(_make_handler(is_fork=False))) as http:
         stk_res = await autofix.run_pr_fix(
             repo, pr_num, scope="all-critical", mode="stacked", token="ghs_test", client=http
@@ -381,10 +382,10 @@ async def test_autofix_preview_stacked_push_and_fork_guard():
     assert len(created_refs) == 1
     assert created_prs[0]["base"] == "feat/add"
 
-    # Finding is now marked resolved
+    # Finding remains open because the fix is not on the PR head yet.
     f_after = store.rget_json(dm.finding_key(repo, pr_num, fp))
-    assert f_after is not None and f_after["state"] == "resolved"
-    assert f_after["fix_commit_sha"] == "newcommitsha99"
+    assert f_after is not None and f_after["state"] == "open"
+    assert "fix_commit_sha" not in f_after
 
     # Fix runs are persisted and listable
     runs = autofix.list_fix_runs(repo, pr_num)

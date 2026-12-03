@@ -225,6 +225,45 @@ def _load_open_findings(repo: str, pr_number: int) -> list[tuple[str, dict[str, 
 # ---------------------------------------------------------------------------
 
 
+def _numbered_context(
+    file_content: str,
+    findings: list[dict[str, Any]],
+    *,
+    head_lines: int = 80,
+    radius: int = 30,
+) -> str:
+    """Return line-numbered file excerpts covering the head of the file and a
+    window around every finding, with explicit omission markers."""
+    lines = file_content.splitlines()
+    if not lines:
+        return ""
+    ranges: list[tuple[int, int]] = [(1, min(len(lines), head_lines))]
+    for finding in findings:
+        start = int(finding.get("start_line") or 0)
+        if start < 1:
+            continue
+        end = int(finding.get("end_line") or start)
+        ranges.append((max(1, start - radius), min(len(lines), max(start, end) + radius)))
+    ranges.sort()
+    merged: list[tuple[int, int]] = []
+    for start, end in ranges:
+        if merged and start <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    out: list[str] = []
+    previous = 0
+    for start, end in merged:
+        if start > previous + 1:
+            out.append(f"... {start - previous - 1} line(s) omitted ...")
+        for line_no in range(start, end + 1):
+            out.append(f"{line_no}: {lines[line_no - 1]}")
+        previous = end
+    if previous < len(lines):
+        out.append(f"... {len(lines) - previous} line(s) omitted ...")
+    return "\n".join(out)
+
+
 async def _generate_llm_edits(
     repo: str,
     pr_number: int,
@@ -248,8 +287,9 @@ async def _generate_llm_edits(
     ):
         configured_model = LLM_PROVIDERS[llm_provider]["default_model"]
 
-    # Add line numbers for reference while telling model old_text must be raw verbatim code
-    numbered = "\n".join(f"{idx + 1}: {ln}" for idx, ln in enumerate(file_content.splitlines()[:600]))
+    # Add line numbers for reference while telling model old_text must be raw verbatim code.
+    # Include windows around every finding so high-line findings still get context.
+    numbered = _numbered_context(file_content, findings, head_lines=600 if not findings else 80)
     finding_lines: list[str] = []
     for f in findings:
         finding_lines.append(
@@ -363,8 +403,27 @@ async def _create_atomic_commit(
     if not base_tree_sha:
         raise ValueError("Base commit has no tree SHA")
 
+    # Preserve executable bits and refuse to turn symlinks/submodules into
+    # regular files by learning each path's mode from the base tree.
+    file_modes: dict[str, str] = {}
+    tree_meta_resp = await http.get(
+        f"{GITHUB_API}/repos/{repo}/git/trees/{base_tree_sha}",
+        params={"recursive": "1"},
+        headers=headers,
+    )
+    if tree_meta_resp.status_code == 200:
+        meta = tree_meta_resp.json() if isinstance(tree_meta_resp.json(), dict) else {}
+        for item in meta.get("tree") or []:
+            if isinstance(item, dict) and item.get("type") == "blob" and item.get("path"):
+                file_modes[str(item["path"])] = str(item.get("mode") or "")
+
     tree_entries: list[dict[str, Any]] = []
     for path, content in updated_files.items():
+        mode = file_modes.get(path, "100644")
+        if mode in ("120000", "160000"):
+            raise ValueError(f"Refusing to replace symlink or submodule path {path}")
+        if mode not in ("100644", "100755"):
+            mode = "100644"
         b_resp = await http.post(
             f"{GITHUB_API}/repos/{repo}/git/blobs",
             headers=headers,
@@ -375,7 +434,7 @@ async def _create_atomic_commit(
         blob_sha = str((b_resp.json() or {}).get("sha") or "")
         tree_entries.append({
             "path": path,
-            "mode": "100644",
+            "mode": mode,
             "type": "blob",
             "sha": blob_sha,
         })
@@ -512,9 +571,11 @@ async def run_pr_fix(
         head_sha = str(head.get("sha") or "")
         head_ref = str(head.get("ref") or "")
         head_repo_full = str(((head.get("repo") or {}) if isinstance(head.get("repo"), dict) else {}).get("full_name") or "")
-        is_fork = bool(head_repo_full) and head_repo_full.lower() != repo.lower()
+        # Fail closed: missing head-repo metadata (deleted fork, restricted
+        # visibility) must never be treated as a same-repository PR.
+        same_repo_head = bool(head_repo_full) and head_repo_full.lower() == repo.lower()
 
-        if is_fork and mode in ("push", "stacked"):
+        if not same_repo_head and mode in ("push", "stacked"):
             run = dm.FixRun(
                 id=run_id,
                 repo=repo,
@@ -523,7 +584,10 @@ async def run_pr_fix(
                 status="failed",
                 target=scope,
                 finding_fingerprints=[fp for fp, _ in selected],
-                error="Autofix push/stacked PR is disabled for fork PRs for security reasons. Use preview mode instead.",
+                error=(
+                    "Autofix push/stacked PR is disabled for fork PRs or missing head repository "
+                    "metadata for security reasons. Use preview mode instead."
+                ),
                 author=author,
                 created_at=now_iso,
             )
@@ -614,7 +678,9 @@ async def run_pr_fix(
                     if count > 0 and patched != current_content:
                         current_content = patched
                         applied_here = True
-                        fixed_fps.extend(fp for fp, _ in needs_llm)
+                        # LLM edits are not attributable to individual findings
+                        # and are not independently verified per finding, so
+                        # leave those findings open for the next review pass.
                         if llm_summary:
                             summaries.append(llm_summary)
                     else:
@@ -739,23 +805,26 @@ async def run_pr_fix(
             )
             return _save_fix_run(run)
 
-        # 6. Mark fixed findings as resolved & dirty readiness
-        for fp in set(fixed_fps):
-            if not dm._FINGERPRINT_RE.fullmatch(fp):
-                continue
-            fkey = dm.finding_key(repo, pr_num, fp)
-            existing_f = store.rget_json(fkey)
-            if isinstance(existing_f, dict):
-                existing_f["state"] = "resolved"
-                existing_f["resolved_at"] = now_iso
-                existing_f["resolved_by"] = author or "pr-agent-autofix"
-                existing_f["fix_run_id"] = run_id
-                existing_f["fix_commit_sha"] = new_commit_sha
-                if created_pr_url:
-                    existing_f["fix_pr_url"] = created_pr_url
-                store.rset_json(fkey, existing_f, ex=dm.FINDING_TTL_S)
+        # 6. Mark verified fixes as resolved & dirty readiness. A stacked fix
+        # lives on another branch, so the original PR's findings stay open
+        # until that PR is merged and the next review verifies them.
+        if mode != "stacked":
+            for fp in set(fixed_fps):
+                if not dm._FINGERPRINT_RE.fullmatch(fp):
+                    continue
+                fkey = dm.finding_key(repo, pr_num, fp)
+                existing_f = store.rget_json(fkey)
+                if isinstance(existing_f, dict):
+                    existing_f["state"] = "resolved"
+                    existing_f["resolved_at"] = now_iso
+                    existing_f["resolved_by"] = author or "pr-agent-autofix"
+                    existing_f["fix_run_id"] = run_id
+                    existing_f["fix_commit_sha"] = new_commit_sha
+                    if created_pr_url:
+                        existing_f["fix_pr_url"] = created_pr_url
+                    store.rset_json(fkey, existing_f, ex=dm.FINDING_TTL_S)
 
-        store.rset(dm.dirty_key(repo, pr_num), f"{now_iso}:{run_id}", ex=dm.DIRTY_TTL_S)
+            store.rset(dm.dirty_key(repo, pr_num), f"{now_iso}:{run_id}", ex=dm.DIRTY_TTL_S)
 
         run = dm.FixRun(
             id=run_id,

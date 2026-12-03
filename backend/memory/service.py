@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import fnmatch
 import hashlib
 import json
 import logging
@@ -355,6 +356,14 @@ def _update_memory_record(
             dids.append(append_dismissal_id)
         if dids:
             validated["_dismissal_ids"] = dids[-64:]
+        existing_mids = existing.get("_merged_ids")
+        mids: list[str] = (
+            [str(x) for x in existing_mids if isinstance(x, str) and x]
+            if isinstance(existing_mids, list)
+            else []
+        )
+        if mids:
+            validated["_merged_ids"] = mids[-64:]
         store.rset_json(key, validated)
         return validated
 
@@ -603,7 +612,14 @@ def retrieve_for_diff(
     active = list_memories(repo, status="active")
     if include_org:
         org = repo.split("/", 1)[0]
-        repo_texts = {_norm_dedupe_text(str(e.get("text") or "")) for e in active}
+        # Only a repository rule that actually applies to this diff overrides
+        # the inherited organization rule; a same-text rule scoped elsewhere
+        # must not suppress org coverage on the current paths.
+        repo_texts = {
+            _norm_dedupe_text(str(e.get("text") or ""))
+            for e in active
+            if _entry_matches_paths(e, norm_paths)[0]
+        }
         for org_entry in list_org_memories(org, status="active"):
             norm_text = _norm_dedupe_text(str(org_entry.get("text") or ""))
             if norm_text and norm_text not in repo_texts:
@@ -1942,10 +1958,19 @@ def add_org_memory(org: str, entry: dm.MemoryEntry | dict[str, Any]) -> dict[str
                 all_entries,
                 key=lambda e: _eviction_key(e, protected=str(e.get("id") or "") == mem_id),
             )[:excess]
-            for v in victims:
-                vid = str(v.get("id") or "")
+            victim_ids = {str(v.get("id") or "") for v in victims}
+            if mem_id in victim_ids:
+                # Retention cannot make room for the new rule without evicting
+                # it (for example, every existing rule is blocking). Reject the
+                # create and leave the existing rules intact.
+                store.rdelete(dm.org_memory_key(org, mem_id))
+                raise ValueError(
+                    "Organization memory is at capacity; archive an existing rule before adding a new one."
+                )
+            for vid in victim_ids:
                 if vid:
-                    store.rdelete(dm.org_memory_key(org, vid))
+                    with store.key_lock(f"orgmemlock:{org.lower()}:{vid}"):
+                        store.rdelete(dm.org_memory_key(org, vid))
         return validated
 
 
@@ -1954,32 +1979,36 @@ def update_org_memory(org: str, mem_id: str, patch: dict[str, Any]) -> dict[str,
     if not valid_memory_id(mem_id):
         return None
     key = dm.org_memory_key(org, mem_id)
-    with store.key_lock(f"orgmemlock:{org.lower()}:{mem_id}"):
-        existing = store.rget_json(key)
-        if not isinstance(existing, dict):
-            return None
-        merged = dict(existing)
-        for field_key, value in patch.items():
-            if field_key not in _UPDATABLE_FIELDS:
-                continue
-            if field_key == "text" and isinstance(value, str):
-                merged[field_key] = value.strip()
-            elif field_key == "scope_globs":
-                merged[field_key] = _norm_globs(value)
-            else:
-                merged[field_key] = value
-        validated = dm.MemoryEntry.model_validate(merged).model_dump()
-        validated["scope_globs"] = _norm_globs(validated["scope_globs"])
-        store.rset_json(key, validated)
-        return validated
+    # All org writers take the org lock so a concurrent create cannot prune
+    # this entry between the read and the write.
+    with store.key_lock(_org_lock_key(org)):
+        with store.key_lock(f"orgmemlock:{org.lower()}:{mem_id}"):
+            existing = store.rget_json(key)
+            if not isinstance(existing, dict):
+                return None
+            merged = dict(existing)
+            for field_key, value in patch.items():
+                if field_key not in _UPDATABLE_FIELDS:
+                    continue
+                if field_key == "text" and isinstance(value, str):
+                    merged[field_key] = value.strip()
+                elif field_key == "scope_globs":
+                    merged[field_key] = _norm_globs(value)
+                else:
+                    merged[field_key] = value
+            validated = dm.MemoryEntry.model_validate(merged).model_dump()
+            validated["scope_globs"] = _norm_globs(validated["scope_globs"])
+            store.rset_json(key, validated)
+            return validated
 
 
 def delete_org_memory(org: str, mem_id: str) -> bool:
     dm.org_memory_prefix(org)
     if not valid_memory_id(mem_id):
         return False
-    with store.key_lock(f"orgmemlock:{org.lower()}:{mem_id}"):
-        return store.rdelete(dm.org_memory_key(org, mem_id)) > 0
+    with store.key_lock(_org_lock_key(org)):
+        with store.key_lock(f"orgmemlock:{org.lower()}:{mem_id}"):
+            return store.rdelete(dm.org_memory_key(org, mem_id)) > 0
 
 
 # ---------------------------------------------------------------------------
@@ -2001,7 +2030,9 @@ def simulate_retrieval(
     incrementing ``hits`` or updating ``last_used``."""
     dm.memory_prefix(repo)
     norm_paths = [_norm_path(p) for p in (changed_paths or []) if _norm_path(p)]
-    if (not norm_paths and not str(diff_text or "").strip()) or max_chars <= 0:
+    # Live retrieval returns nothing without a changed path, so the simulator
+    # must not invent keyword-only matches from a snippet alone.
+    if not norm_paths or max_chars <= 0:
         return {
             "repo": repo,
             "matches": [],
@@ -2014,7 +2045,13 @@ def simulate_retrieval(
     candidates = [e for e in _load_all_raw(repo) if e.get("status") in statuses]
     if include_org:
         org = repo.split("/", 1)[0]
-        repo_texts = {_norm_dedupe_text(str(e.get("text") or "")) for e in candidates}
+        # Only active repository rules that apply to these paths override an
+        # inherited org rule; pending or out-of-scope duplicates must not.
+        repo_texts = {
+            _norm_dedupe_text(str(e.get("text") or ""))
+            for e in candidates
+            if e.get("status") == "active" and _entry_matches_paths(e, norm_paths)[0]
+        }
         for org_entry in list_org_memories(org, status="active"):
             norm_text = _norm_dedupe_text(str(org_entry.get("text") or ""))
             if norm_text and norm_text not in repo_texts:
@@ -2131,7 +2168,7 @@ _POSITIVE_POLARITY_RE = re.compile(
     r"(?i)\b(?:always|must|prefer|require|requires|use|enforce|ensure|keep|mandatory)\b"
 )
 _NEGATIVE_POLARITY_RE = re.compile(
-    r"(?i)\b(?:never|avoid|do\s+not|don'?t|forbid|forbidden|prohibited|disallow|disallowed|ban|banned|no\s+longer)\b"
+    r"(?i)\b(?:never|avoid|do\s+not|must\s+not|don'?t|forbid|forbidden|prohibited|disallow|disallowed|ban|banned|no\s+longer)\b"
 )
 _POLARITY_STOPWORDS = frozenset({
     "always", "never", "must", "avoid", "prefer", "require", "requires",
@@ -2142,7 +2179,38 @@ _POLARITY_STOPWORDS = frozenset({
 })
 
 
+def _glob_segments(pattern: str) -> list[str]:
+    return [seg for seg in _norm_path(pattern).split("/") if seg]
+
+
+def _segments_can_overlap(a: str, b: str) -> bool:
+    """Whether two single path segments (no ``/``) can match the same name."""
+    if a == "**" or b == "**" or a == b:
+        return True
+    a_wild = any(ch in a for ch in "*?[")
+    b_wild = any(ch in b for ch in "*?[")
+    if a_wild and b_wild:
+        _, ext_a = posixpath.splitext(a)
+        _, ext_b = posixpath.splitext(b)
+        if (
+            ext_a
+            and ext_b
+            and not any(ch in ext_a + ext_b for ch in "*?[")
+            and ext_a.lower() != ext_b.lower()
+        ):
+            return False
+        return True
+    if a_wild:
+        return fnmatch.fnmatchcase(b, a)
+    if b_wild:
+        return fnmatch.fnmatchcase(a, b)
+    return False
+
+
 def _globs_can_overlap(globs_a: list[str], globs_b: list[str]) -> bool:
+    """Conservative segment-aware check for whether two scope globs can match
+    the same path. ``*`` only spans one path segment, so a prefix match alone
+    (``src/*.py`` vs ``src/models/config.txt``) is not an overlap."""
     na = _norm_globs(globs_a)
     nb = _norm_globs(globs_b)
     if any(g in ("**", "*", "**/*") for g in na) or any(g in ("**", "*", "**/*") for g in nb):
@@ -2150,18 +2218,23 @@ def _globs_can_overlap(globs_a: list[str], globs_b: list[str]) -> bool:
     if set(na) & set(nb):
         return True
     for ga in na:
-        prefix_a = ga.split("*", 1)[0].rstrip("/")
+        seg_a = _glob_segments(ga)
         for gb in nb:
-            prefix_b = gb.split("*", 1)[0].rstrip("/")
-            if not prefix_a or not prefix_b:
-                # Extension-based globs: check shared suffix if both end with an extension.
-                _, ext_a = posixpath.splitext(ga)
-                _, ext_b = posixpath.splitext(gb)
-                if ext_a and ext_b and ext_a.lower() == ext_b.lower():
+            seg_b = _glob_segments(gb)
+            i = 0
+            while i < len(seg_a) and i < len(seg_b):
+                if not _segments_can_overlap(seg_a[i], seg_b[i]):
+                    break
+                if seg_a[i] == "**" or seg_b[i] == "**":
                     return True
-                continue
-            if prefix_a == prefix_b or prefix_a.startswith(prefix_b + "/") or prefix_b.startswith(prefix_a + "/"):
-                return True
+                i += 1
+            else:
+                if i == len(seg_a) and i == len(seg_b):
+                    return True
+                if i == len(seg_a) and seg_a and seg_a[-1] == "**":
+                    return True
+                if i == len(seg_b) and seg_b and seg_b[-1] == "**":
+                    return True
     return False
 
 
@@ -2177,7 +2250,9 @@ def _rule_polarity(text: str) -> str:
         m_pos = _POSITIVE_POLARITY_RE.search(text)
         m_neg = _NEGATIVE_POLARITY_RE.search(text)
         if m_neg and m_pos:
-            return "negative" if m_neg.start() < m_pos.start() else "positive"
+            # "Must not ..." starts both directives at the same index;
+            # the negative form must win that tie.
+            return "negative" if m_neg.start() <= m_pos.start() else "positive"
     return "neutral"
 
 
@@ -2305,10 +2380,10 @@ def merge_memories(
     dm.memory_prefix(repo)
     if not valid_memory_id(keep_id):
         raise ValueError("invalid keep_id")
-    clean_merge_ids = [
+    clean_merge_ids = list(dict.fromkeys(
         mid for mid in (merge_ids or [])
         if valid_memory_id(mid) and mid != keep_id
-    ]
+    ))
     if not clean_merge_ids:
         raise ValueError("merge_ids must contain at least one distinct valid memory id")
 
@@ -2326,13 +2401,42 @@ def merge_memories(
         if not merged_records:
             raise KeyError("none of merge_ids were found")
 
-        combined_globs = list(_norm_globs(scope_globs if scope_globs is not None else keep.get("scope_globs")))
+        if keep.get("status") != "active" and any(
+            rec.get("status") == "active" for rec in merged_records
+        ):
+            raise ValueError(
+                "Cannot merge an active rule into a non-active target; keep the active rule instead."
+            )
+
+        if scope_globs is not None:
+            explicit_globs: list[str] = []
+            for g in scope_globs:
+                norm_g = _norm_path(str(g or ""))
+                if norm_g and norm_g not in explicit_globs:
+                    explicit_globs.append(norm_g)
+            if not explicit_globs:
+                explicit_globs = ["**"]
+            if len(explicit_globs) > 20:
+                raise ValueError("scope_globs must contain 20 or fewer distinct globs")
+            combined_globs = explicit_globs
+        else:
+            combined_globs = list(_norm_globs(keep.get("scope_globs")))
+
+        applied_ids = {
+            str(mid) for mid in (keep.get("_merged_ids") or [])
+            if isinstance(mid, str) and mid
+        }
         total_hits = int(keep.get("hits") or 0)
         max_conf = float(keep.get("confidence", 0.7))
         is_blocking = bool(keep.get("blocking")) if blocking is None else bool(blocking)
         latest_used = keep.get("last_used")
 
         for rec in merged_records:
+            mid = str(rec.get("id") or "")
+            # Replaying a merge after a partial archive failure must not add the
+            # same source's hits again.
+            if mid in applied_ids or rec.get("status") == "archived":
+                continue
             if scope_globs is None:
                 for g in _norm_globs(rec.get("scope_globs")):
                     if g not in combined_globs:
@@ -2345,7 +2449,11 @@ def merge_memories(
             if rec_used and (not latest_used or str(rec_used) > str(latest_used)):
                 latest_used = rec_used
 
-        # If a specific glob was combined with a wildcard, keep all unique globs up to 20
+        if scope_globs is None and len(combined_globs) > 20:
+            raise ValueError(
+                "Merged scope would exceed 20 globs; pass an explicit scope_globs list of 20 or fewer."
+            )
+
         updated = dict(keep)
         if text is not None and text.strip():
             updated["text"] = text.strip()[:dm.MEMORY_TEXT_MAX]
@@ -2356,6 +2464,13 @@ def merge_memories(
         updated["last_used"] = latest_used
         validated = dm.MemoryEntry.model_validate(updated).model_dump()
         validated["scope_globs"] = _norm_globs(validated["scope_globs"])
+        merged_marker_ids = list(applied_ids)
+        for rec in merged_records:
+            mid = str(rec.get("id") or "")
+            if mid and mid not in merged_marker_ids:
+                merged_marker_ids.append(mid)
+        if merged_marker_ids:
+            validated["_merged_ids"] = merged_marker_ids[-64:]
         store.rset_json(dm.memory_key(repo, keep_id), validated)
 
         removed_ids: list[str] = []
@@ -2403,15 +2518,27 @@ def decay_stale_memories(
             age_days = (now - ref_dt).total_seconds() / 86400.0
             if hits > 0 or age_days < stale_days:
                 continue
-            old_conf = float(entry.get("confidence", 0.7))
-            new_conf = round(max(0.0, old_conf - abs(decay_step)), 3)
-            will_archive = new_conf < archive_below
-            updated = dict(entry)
-            updated["confidence"] = new_conf
-            if will_archive:
-                updated["status"] = "archived"
-            if not dry_run:
-                store.rset_json(dm.memory_key(repo, str(entry["id"])), updated)
+            mem_id = str(entry.get("id") or "")
+            if not mem_id:
+                continue
+            with store.key_lock(f"memlock:{repo.lower()}:{mem_id}"):
+                latest = store.rget_json(dm.memory_key(repo, mem_id))
+                if not isinstance(latest, dict):
+                    continue
+                if latest.get("status") != "active" or latest.get("blocking"):
+                    continue
+                # A retrieval may have recorded a hit after the outer snapshot.
+                if int(latest.get("hits") or 0) != hits or latest.get("last_used") != entry.get("last_used"):
+                    continue
+                old_conf = float(latest.get("confidence", 0.7))
+                new_conf = round(max(0.0, old_conf - abs(decay_step)), 3)
+                will_archive = new_conf < archive_below
+                updated = dict(latest)
+                updated["confidence"] = new_conf
+                if will_archive:
+                    updated["status"] = "archived"
+                if not dry_run:
+                    store.rset_json(dm.memory_key(repo, mem_id), updated)
             if will_archive:
                 archived.append(updated)
             else:
