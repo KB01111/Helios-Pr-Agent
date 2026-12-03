@@ -13,6 +13,7 @@ type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 const RULES: [Method, string][] = [
   ["GET", "/health"],
   ["GET", "/quota"],
+  ["GET", "/analytics"],
   ["GET", "/config/status"],
   ["GET", "/config/settings"],
   ["PUT", "/config/settings"],
@@ -20,6 +21,7 @@ const RULES: [Method, string][] = [
   ["GET", "/github-app/health"],
   ["GET", "/github-app/repositories"],
   ["POST", "/github-app/webhook"],
+  ["POST", "/github-app/auto-configure"],
   ["GET", "/agents"],
   ["POST", "/agents"],
   ["GET", `/agents/${SEG}`],
@@ -29,6 +31,7 @@ const RULES: [Method, string][] = [
   ["GET", `/runs/${SEG}`],
   ["POST", `/runs/${SEG}/approve`],
   ["GET", "/prs/inbox"],
+  ["GET", `${REPO}/pulls`],
   ["GET", `${REPO}/config`],
   ["GET", `${REPO}/memory`],
   ["POST", `${REPO}/memory`],

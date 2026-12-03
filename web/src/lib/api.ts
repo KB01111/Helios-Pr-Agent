@@ -92,9 +92,13 @@ function makeApi(getToken: TokenGetter) {
     testProvider: (provider: string) => send<Record<string, unknown>>("POST", "/config/test", { provider }),
     appHealth: () => get<AppHealth>("/github-app/health"),
     appRepos: () => get<AppRepos>("/github-app/repositories"),
-    completeAppManifest: (code: string) => send<{ slug: string; name: string; html_url: string; install_url: string }>("POST", "/github-app/manifest/complete", { code }),
+    completeAppManifest: (code: string) =>
+      send<{ slug: string; name: string; html_url: string; install_url: string; agent_created?: boolean }>("POST", "/github-app/manifest/complete", { code }),
+    autoSetupGitHubApp: (opts?: { force_webhook?: boolean; enable_repos?: boolean }) =>
+      send<AutoSetupResult>("POST", "/github-app/auto-setup", opts ?? {}),
     fixWebhook: (base_url: string) => send<{ url: string }>("POST", "/github-app/webhook", { base_url }),
     quota: () => get<Quota>("/quota"),
+    analytics: (repo?: string) => get<Analytics>(`/analytics${repo ? `?repo=${encodeURIComponent(repo)}` : ""}`),
 
     agents: () => get<Agent[]>("/agents"),
     createAgent: (a: Partial<Agent>) => send<Agent>("POST", "/agents", a),
@@ -115,8 +119,12 @@ function makeApi(getToken: TokenGetter) {
       send<{ finding: Finding }>("POST", `${repoPath(repo)}/pulls/${pr}/findings/${fp}/state`, { state, reason }),
 
     repoConfig: (repo: string) => get<RepoConfig>(`${repoPath(repo)}/config`),
+    repoPulls: (repo: string, state: "open" | "closed" | "all" = "open") =>
+      get<{ repo: string; items: RepoPull[] }>(`${repoPath(repo)}/pulls?state=${state}`),
     memory: (repo: string) => get<MemoryList>(`${repoPath(repo)}/memory`),
     addMemory: (repo: string, m: Partial<MemoryEntry>) => send<MemoryEntry>("POST", `${repoPath(repo)}/memory`, m),
+    importMemory: (repo: string, items: Partial<MemoryEntry>[]) =>
+      send<{ imported: number; skipped?: number }>("POST", `${repoPath(repo)}/memory/import`, { items }),
     patchMemory: (repo: string, id: string, m: Partial<MemoryEntry>) =>
       send<MemoryEntry>("PATCH", `${repoPath(repo)}/memory/${encodeURIComponent(id)}`, m),
     deleteMemory: (repo: string, id: string) => del<unknown>(`${repoPath(repo)}/memory/${encodeURIComponent(id)}`),
@@ -246,6 +254,29 @@ export interface AppRepos {
   problems: string[];
 }
 
+export interface AutoSetupResult {
+  configured: boolean;
+  ok: boolean;
+  slug: string | null;
+  name: string | null;
+  webhook_fixed: boolean;
+  webhook_url: string | null;
+  agent_created: boolean;
+  agent_name: string | null;
+  installed_count: number;
+  newly_enabled: string[];
+  total_enabled: number;
+  install_url: string | null;
+  problems: string[];
+}
+
+export function activeBackendUrl(me: Me | null | undefined): string | null {
+  const list = me?.backends ?? [];
+  if (!list.length) return null;
+  const chosen = getSelectedBackend();
+  return (list.find((b) => b.id === chosen) ?? list.find((b) => b.id === me?.defaultBackend) ?? list[0])?.url ?? null;
+}
+
 export interface Quota {
   upstash_box: { used: number; limit: number; remaining: number };
   vercel_sandbox: { used: number; limit: number; remaining: number };
@@ -315,18 +346,84 @@ export interface Finding {
   file: string;
   start_line: number;
   end_line: number;
+  side?: "LEFT" | "RIGHT";
   severity: "critical" | "major" | "minor" | "nit";
   category: string;
   title: string;
   body?: string;
+  suggestion_patch?: string | null;
+  confidence?: number;
+  source?: "llm" | "tool" | "memory";
+  learning_ids?: string[];
   state: "open" | "resolved" | "dismissed" | "outdated";
   url?: string | null;
+}
+
+export interface PreMergeCheckResult {
+  name: string;
+  mode: "warning" | "error";
+  passed: boolean;
+  detail?: string;
+}
+
+export interface LinkedIssueResult {
+  number: number;
+  title: string;
+  url?: string | null;
+  addressed: "yes" | "partial" | "no";
+  evidence?: string;
 }
 
 export interface PullReadiness {
   report: ReadinessReport | null;
   findings: Finding[];
   activity_stale?: boolean;
+  pre_merge_checks?: PreMergeCheckResult[];
+  linked_issues?: LinkedIssueResult[];
+}
+
+export interface RepoPull {
+  number: number;
+  title: string;
+  state: string;
+  draft: boolean;
+  author: string;
+  url: string;
+  head_ref: string;
+  base_ref: string;
+  updated_at: string;
+}
+
+export interface Analytics {
+  repo: string | null;
+  prs: {
+    total: number;
+    open: number;
+    merged: number;
+    avg_score: number | null;
+    bands: Record<Band, number>;
+  };
+  findings: {
+    total: number;
+    by_severity: Record<"critical" | "major" | "minor" | "nit", number>;
+    by_category: Record<string, number>;
+    by_state: Record<"open" | "resolved" | "dismissed" | "outdated", number>;
+    by_source: Record<"llm" | "tool" | "memory", number>;
+    signal_rate: number | null;
+  };
+  memory: {
+    total: number;
+    by_status: Record<"active" | "pending" | "archived", number>;
+    by_kind: Record<MemoryEntry["kind"], number>;
+    top_learnings: { id: string; repo: string; kind: string; text: string; hits: number; blocking: boolean }[];
+  };
+  runs: {
+    total: number;
+    completed: number;
+    failed: number;
+    queued: number;
+    running: number;
+  };
 }
 
 export interface ManualReview {

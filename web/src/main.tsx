@@ -3,13 +3,10 @@ import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
 import { ErrorBox, Spinner, ToastProvider } from "./components/ui";
+import { initTheme } from "./lib/theme";
 import "./index.css";
 
-// Follow the OS theme.
-const media = window.matchMedia("(prefers-color-scheme: dark)");
-const applyTheme = () => document.documentElement.classList.toggle("dark", media.matches);
-applyTheme();
-media.addEventListener("change", applyTheme);
+initTheme();
 
 /** The publishable key comes from the Worker at runtime, so one build works for any Clerk instance. */
 function Root() {
@@ -23,7 +20,7 @@ function Root() {
       .catch(() => setError("Could not load dashboard config"));
   }, [key]);
   if (error) return <ErrorBox error={error} />;
-  if (!key) return <Spinner />;
+  if (!key) return <Spinner label="Starting dashboard…" />;
   return (
     <ClerkProvider publishableKey={key} afterSignOutUrl="/">
       <ToastProvider>

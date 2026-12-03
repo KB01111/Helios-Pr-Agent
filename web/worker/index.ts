@@ -11,7 +11,7 @@
 //   list of backend routes (worker/routes.ts).
 import { AuthError, verifySession, type AuthEnv } from "./auth";
 import { BACKEND_HEADER, listBackends, pickBackend, type BackendEnv } from "./backends";
-import { completeManifest, ManifestError } from "./github-app";
+import { autoConfigureGitHubApp, completeManifest, ManifestError } from "./github-app";
 import { isAllowedRoute, timeoutFor } from "./routes";
 
 export interface Env extends AuthEnv, BackendEnv {
@@ -116,6 +116,22 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
     } catch (err) {
       if (err instanceof ManifestError) return json({ detail: err.message }, err.status);
       return json({ detail: "could not complete the GitHub App setup" }, 502);
+    }
+  }
+  if (path === "/github-app/auto-setup" && request.method === "POST") {
+    const backend = pickBackend(env, request.headers.get(BACKEND_HEADER));
+    if (!backend) return json({ detail: "no backend is configured on the dashboard Worker" }, 503);
+    try {
+      const body = (await request.json().catch(() => ({}))) as { force_webhook?: boolean; enable_repos?: boolean };
+      return json(
+        await autoConfigureGitHubApp(backend, {
+          forceWebhook: Boolean(body.force_webhook),
+          enableRepos: Boolean(body.enable_repos),
+        }),
+      );
+    } catch (err) {
+      if (err instanceof ManifestError) return json({ detail: err.message }, err.status);
+      return json({ detail: "could not auto-configure the GitHub App" }, 502);
     }
   }
   if (!isAllowedRoute(request.method, path)) return json({ detail: "not found" }, 404);

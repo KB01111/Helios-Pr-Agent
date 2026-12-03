@@ -1,7 +1,46 @@
-import { ChevronDown, ChevronRight, ExternalLink, RefreshCw, Sparkles } from "lucide-react";
-import { useState } from "react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  ExternalLink,
+  FileCode2,
+  GitPullRequest,
+  Link2,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  Sparkles,
+  User,
+  Wrench,
+  X,
+} from "lucide-react";
+import { useMemo, useState } from "react";
 import { PageTitle } from "@/components/page";
-import { Badge, Button, Card, Empty, ErrorBox, Input, Select, Spinner, relTime, useAction } from "@/components/ui";
+import { ReviewPrDialog } from "@/components/review-pr-dialog";
+import {
+  Badge,
+  Button,
+  Card,
+  CodeChip,
+  CopyButton,
+  Dialog,
+  Empty,
+  ErrorBox,
+  Field,
+  FilterBar,
+  Input,
+  PageSkeleton,
+  ScoreRing,
+  Select,
+  Spinner,
+  StatusPill,
+  Tabs,
+  Textarea,
+  cn,
+  relTime,
+  useAction,
+} from "@/components/ui";
 import { useApi, useQuery, type Band, type Finding, type InboxPR } from "@/lib/api";
 import { useSearchParam } from "@/lib/router";
 
@@ -12,58 +51,249 @@ export const BAND: Record<Band, { label: string; tone: "success" | "info" | "war
   blocked: { label: "Blocked", tone: "danger" },
 };
 
+const BAND_EDGE: Record<Band, string> = {
+  ready: "border-l-success/65",
+  ready_with_nits: "border-l-info/65",
+  needs_work: "border-l-warning/75",
+  blocked: "border-l-destructive",
+};
+
 const SEV_TONE = { critical: "danger", major: "warning", minor: "info", nit: "neutral" } as const;
+
+const SEV_EDGE: Record<Finding["severity"], string> = {
+  critical: "border-l-destructive",
+  major: "border-l-warning",
+  minor: "border-l-info/70",
+  nit: "border-l-border",
+};
+
+const DISMISS_PRESETS = [
+  "Intentional pattern in this codebase",
+  "False positive — handled safely elsewhere",
+  "Not applicable to this module",
+  "Acceptable trade-off for this change",
+];
+
+function PatchPreview({ patch }: { patch: string }) {
+  const lines = patch.split("\n");
+  return (
+    <div className="mt-3 overflow-hidden rounded-lg border border-border bg-surface-subtle">
+      <div className="flex items-center justify-between border-b border-border/80 bg-card/60 px-3 py-1.5 text-[11px] text-muted-foreground">
+        <span className="inline-flex items-center gap-1.5 font-medium text-foreground/85">
+          <FileCode2 className="size-3.5 text-primary" />
+          Suggested fix
+        </span>
+        <CopyButton text={patch} label="Copy fix" size="xs" variant="ghost" />
+      </div>
+      <pre className="overflow-x-auto py-2 font-mono text-xs leading-relaxed">
+        {lines.map((line, i) => {
+          const isAdd = line.startsWith("+") && !line.startsWith("+++");
+          const isDel = line.startsWith("-") && !line.startsWith("---");
+          const isHunk = line.startsWith("@@");
+          return (
+            <div
+              key={i}
+              className={cn(
+                "px-3",
+                isAdd && "bg-success/12 text-success",
+                isDel && "bg-destructive/12 text-destructive",
+                isHunk && "bg-info/10 text-info",
+              )}
+            >
+              {line || " "}
+            </div>
+          );
+        })}
+      </pre>
+    </div>
+  );
+}
 
 export default function InboxPage() {
   const api = useApi();
   const [repo, setRepo] = useSearchParam("repo");
   const [state, setState] = useState("open");
-  const [draft, setDraft] = useState(repo);
-  const q = useQuery(() => api.inbox(repo || undefined, state), [repo, state]);
+  const [bandFilter, setBandFilter] = useState<"all" | Band>("all");
+  const [search, setSearch] = useState("");
   const [open, setOpen] = useState<string | null>(null);
+  const [reviewOpen, setReviewOpen] = useState(false);
+
+  const q = useQuery(() => api.inbox(repo || undefined, state), [repo, state]);
+  const agentsQ = useQuery(() => api.agents());
+
+  const knownRepos = useMemo(() => {
+    const s = new Set<string>();
+    for (const a of agentsQ.data ?? []) a.target_repos.forEach((r) => s.add(r));
+    for (const pr of q.data?.items ?? []) s.add(pr.repo);
+    if (repo) s.add(repo);
+    return [...s].sort();
+  }, [agentsQ.data, q.data, repo]);
+
+  const items = q.data?.items ?? [];
+  const bandCounts = useMemo(() => {
+    const c = { all: items.length, blocked: 0, needs_work: 0, ready_with_nits: 0, ready: 0 };
+    for (const pr of items) {
+      if (pr.band in c) c[pr.band]++;
+    }
+    return c;
+  }, [items]);
+
+  const visible = useMemo(() => {
+    const needle = search.trim().toLowerCase();
+    return items.filter((pr) => {
+      if (bandFilter !== "all" && pr.band !== bandFilter) return false;
+      if (!needle) return true;
+      return (
+        pr.title.toLowerCase().includes(needle) ||
+        pr.repo.toLowerCase().includes(needle) ||
+        pr.author.toLowerCase().includes(needle) ||
+        `#${pr.pr_number}`.includes(needle)
+      );
+    });
+  }, [items, bandFilter, search]);
+
+  const hasFilters = bandFilter !== "all" || search.trim().length > 0 || repo.length > 0;
+
+  if (q.loading && !q.data) return <PageSkeleton cards={2} />;
 
   return (
-    <>
+    <div className="grid gap-5">
       <PageTitle
         title="PR inbox"
-        description="Merge readiness of pull requests across all repositories."
+        badge={
+          <Badge tone={bandCounts.blocked > 0 ? "danger" : "neutral"} className="font-mono tabular-nums">
+            {items.length} PR{items.length === 1 ? "" : "s"}
+          </Badge>
+        }
+        description="Triage merge readiness, inspect pre-merge checks, and resolve or dismiss inline review findings."
+        className="mb-0"
         actions={
-          <Button variant="outline" onClick={q.reload} busy={q.loading}>
-            <RefreshCw /> Refresh
-          </Button>
+          <>
+            <Button onClick={() => setReviewOpen(true)}>
+              <Sparkles /> Review a PR
+            </Button>
+            <Button variant="outline" onClick={q.reload} busy={q.loading}>
+              <RefreshCw /> Refresh
+            </Button>
+          </>
         }
       />
-      <form
-        className="mb-4 flex flex-col gap-2 sm:flex-row"
-        onSubmit={(e) => {
-          e.preventDefault();
-          setRepo(draft.trim());
-        }}
-      >
-        <Input placeholder="Filter by repository (owner/name)" value={draft} onChange={(e) => setDraft(e.target.value)} onBlur={() => setRepo(draft.trim())} />
-        <Select value={state} onChange={(e) => setState(e.target.value)}>
-          <option value="open">Open</option>
-          <option value="closed">Closed</option>
-          <option value="all">All</option>
-        </Select>
-      </form>
-      <Card>
-        {q.loading && !q.data ? (
-          <Spinner />
-        ) : q.error ? (
-          <ErrorBox error={q.error} onRetry={q.reload} />
-        ) : !q.data?.items.length ? (
-          <Empty title="Nothing in the inbox">Pull requests show up here after the agent reviews them.</Empty>
+
+      <div className="grid gap-3">
+        <FilterBar
+          actions={
+            <div className="flex flex-wrap items-center gap-2">
+              <Select value={repo} onChange={(e) => setRepo(e.target.value)} aria-label="Repository filter" className="min-w-48">
+                <option value="">All repositories</option>
+                {knownRepos.map((r) => (
+                  <option key={r} value={r}>
+                    {r}
+                  </option>
+                ))}
+              </Select>
+              <Select value={state} onChange={(e) => setState(e.target.value)} aria-label="PR state">
+                <option value="open">Open PRs</option>
+                <option value="closed">Closed / Merged</option>
+                <option value="all">All states</option>
+              </Select>
+              {hasFilters && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    setBandFilter("all");
+                    setSearch("");
+                    setRepo("");
+                  }}
+                >
+                  <X /> Clear
+                </Button>
+              )}
+            </div>
+          }
+        >
+          <div className="relative min-w-56 flex-1">
+            <Search className="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground" />
+            <Input
+              placeholder="Search by PR title, #number, repo, or author…"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              className="pl-9"
+            />
+          </div>
+        </FilterBar>
+
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <Tabs
+            value={bandFilter}
+            onChange={setBandFilter}
+            items={[
+              { value: "all", label: "All", count: bandCounts.all },
+              { value: "blocked", label: "Blocked", count: bandCounts.blocked },
+              { value: "needs_work", label: "Needs work", count: bandCounts.needs_work },
+              { value: "ready_with_nits", label: "Ready w/ nits", count: bandCounts.ready_with_nits },
+              { value: "ready", label: "Ready", count: bandCounts.ready },
+            ]}
+          />
+          <span className="font-mono text-xs tabular-nums text-muted-foreground">
+            Showing {visible.length} of {items.length} PR{items.length === 1 ? "" : "s"}
+          </span>
+        </div>
+      </div>
+
+      <Card className="overflow-hidden">
+        {q.error ? (
+          <div className="p-4">
+            <ErrorBox error={q.error} onRetry={q.reload} />
+          </div>
+        ) : !visible.length ? (
+          <Empty
+            title={items.length ? "No pull requests match your filters" : "No pull requests in the inbox yet"}
+            icon={<GitPullRequest className="size-5" />}
+            action={
+              items.length ? (
+                <Button
+                  variant="outline"
+                  onClick={() => {
+                    setBandFilter("all");
+                    setSearch("");
+                    setRepo("");
+                  }}
+                >
+                  Clear filters
+                </Button>
+              ) : (
+                <Button onClick={() => setReviewOpen(true)}>
+                  <Sparkles /> Review an open PR now
+                </Button>
+              )
+            }
+          >
+            {items.length
+              ? "Switch the readiness band, pick another repository, or clear the search query."
+              : "Pull requests arrive automatically from GitHub webhooks, or start an on-demand review for any open PR."}
+          </Empty>
         ) : (
-          <ul className="divide-y">
-            {q.data.items.map((pr) => {
+          <ul className="divide-y divide-border/80">
+            {visible.map((pr) => {
               const key = `${pr.repo}#${pr.pr_number}`;
               return <PrRow key={key} pr={pr} open={open === key} onToggle={() => setOpen(open === key ? null : key)} onChanged={q.reload} />;
             })}
           </ul>
         )}
       </Card>
-    </>
+
+      <ReviewPrDialog
+        open={reviewOpen}
+        onClose={() => setReviewOpen(false)}
+        repos={knownRepos}
+        defaultRepo={repo || undefined}
+        onDone={(r, n) => {
+          setOpen(`${r}#${n}`);
+          void q.reload();
+        }}
+      />
+    </div>
   );
 }
 
@@ -71,32 +301,69 @@ function PrRow({ pr, open, onToggle, onChanged }: { pr: InboxPR; open: boolean; 
   const api = useApi();
   const { busy, run } = useAction();
   const band = BAND[pr.band] ?? BAND.needs_work;
+  const edge = BAND_EDGE[pr.band] ?? BAND_EDGE.needs_work;
   const counts = pr.findings_counts;
 
   return (
-    <li>
-      <div className="flex flex-wrap items-center gap-3 px-4 py-3">
-        <button onClick={onToggle} className="flex min-w-0 flex-1 items-center gap-3 text-left" aria-expanded={open}>
-          {open ? <ChevronDown className="size-4 shrink-0" /> : <ChevronRight className="size-4 shrink-0" />}
-          <span className="w-12 shrink-0 text-right text-lg font-semibold tabular-nums">{pr.score}</span>
-          <span className="min-w-0">
-            <span className="block truncate font-medium">{pr.title || `PR #${pr.pr_number}`}</span>
-            <span className="block truncate text-xs text-muted-foreground">
-              {pr.repo} #{pr.pr_number} · {pr.author} · {relTime(pr.updated_at)}
+    <li className={cn("border-l-2 transition-colors", open || pr.band === "blocked" ? edge : "border-l-transparent")}>
+      <div
+        className={cn(
+          "flex flex-wrap items-center gap-3 px-4 py-3.5 transition-colors",
+          open ? "bg-surface-subtle/60" : "hover:bg-surface-subtle/40",
+        )}
+      >
+        <button onClick={onToggle} className="flex min-w-0 flex-1 cursor-pointer items-center gap-3.5 text-left" aria-expanded={open}>
+          <span className="flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground">
+            {open ? <ChevronDown className="size-4" /> : <ChevronRight className="size-4" />}
+          </span>
+          <ScoreRing score={pr.score} size={42} stroke={3.5} />
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-sm font-medium text-foreground">{pr.title || `PR #${pr.pr_number}`}</span>
+            <span className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+              <CodeChip>{`${pr.repo}#${pr.pr_number}`}</CodeChip>
+              <span className="inline-flex items-center gap-1">
+                <User className="size-3 opacity-70" />
+                {pr.author || "unknown"}
+              </span>
+              <span className="font-mono text-[11px] tabular-nums">{relTime(pr.updated_at)}</span>
             </span>
           </span>
         </button>
+
         <div className="flex flex-wrap items-center gap-1.5">
-          <Badge tone={band.tone}>{band.label}</Badge>
-          {counts.critical > 0 && <Badge tone="danger">{counts.critical} critical</Badge>}
-          {counts.major > 0 && <Badge tone="warning">{counts.major} major</Badge>}
-          {counts.minor + counts.nit > 0 && <Badge>{counts.minor + counts.nit} minor</Badge>}
+          <StatusPill tone={band.tone}>{band.label}</StatusPill>
+          {counts.critical > 0 && (
+            <Badge tone="danger" className="font-mono tabular-nums">
+              {counts.critical} critical
+            </Badge>
+          )}
+          {counts.major > 0 && (
+            <Badge tone="warning" className="font-mono tabular-nums">
+              {counts.major} major
+            </Badge>
+          )}
+          {counts.minor + counts.nit > 0 && (
+            <Badge className="font-mono tabular-nums">{counts.minor + counts.nit} minor</Badge>
+          )}
         </div>
-        <div className="flex gap-1.5">
-          <Button size="sm" variant="outline" busy={busy === "review"} onClick={async () => (await run("review", () => api.review(pr.repo, pr.pr_number), "Review finished")) && onChanged()}>
+
+        <div className="flex items-center gap-1">
+          <Button
+            size="sm"
+            variant="outline"
+            busy={busy === "review"}
+            onClick={async () => (await run("review", () => api.review(pr.repo, pr.pr_number, false), "Review finished")) && onChanged()}
+          >
             <Sparkles /> Review
           </Button>
-          <Button size="sm" variant="ghost" aria-label="Recompute readiness" busy={busy === "recompute"} onClick={async () => (await run("recompute", () => api.recompute(pr.repo, pr.pr_number), "Readiness updated")) && onChanged()}>
+          <Button
+            size="sm"
+            variant="ghost"
+            title="Recompute readiness score"
+            aria-label="Recompute readiness"
+            busy={busy === "recompute"}
+            onClick={async () => (await run("recompute", () => api.recompute(pr.repo, pr.pr_number), "Readiness updated")) && onChanged()}
+          >
             <RefreshCw />
           </Button>
           <a href={pr.url} target="_blank" rel="noreferrer" aria-label="Open on GitHub">
@@ -115,86 +382,328 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
   const api = useApi();
   const { busy, run } = useAction();
   const q = useQuery(() => api.readiness(pr.repo, pr.pr_number), [pr.repo, pr.pr_number, pr.score]);
+  const [findingFilter, setFindingFilter] = useState<"open" | "resolved" | "dismissed" | "all">("open");
+  const [dismissTarget, setDismissTarget] = useState<Finding | null>(null);
+  const [dismissReason, setDismissReason] = useState("");
 
-  const setState = async (f: Finding, state: "dismissed" | "resolved" | "open") => {
-    const reason = state === "dismissed" ? prompt("Why dismiss? The agent remembers this for the repository.") ?? undefined : undefined;
-    if (state === "dismissed" && reason === undefined) return;
-    const ok = await run(f.fingerprint, () => api.setFinding(pr.repo, pr.pr_number, f.fingerprint, state, reason), `Finding ${state}`);
+  const setState = async (f: Finding, state: "dismissed" | "resolved" | "open", reason?: string) => {
+    const ok = await run(
+      f.fingerprint,
+      () => api.setFinding(pr.repo, pr.pr_number, f.fingerprint, state, reason),
+      state === "dismissed" ? "Finding dismissed & taught to repo memory" : `Finding marked ${state}`,
+    );
     if (ok) {
       await q.reload();
       onChanged();
     }
   };
 
-  if (q.loading && !q.data) return <Spinner />;
-  if (q.error) return <ErrorBox error={q.error} onRetry={q.reload} />;
-  const { report, findings } = q.data!;
+  if (q.loading && !q.data) return <Spinner label="Loading readiness & findings…" />;
+  if (q.error) {
+    return (
+      <div className="border-t border-border/80 bg-surface-subtle/50 p-4">
+        <ErrorBox error={q.error} onRetry={q.reload} />
+      </div>
+    );
+  }
+
+  const { report, findings, pre_merge_checks = [], linked_issues = [], activity_stale } = q.data!;
+  const openCount = findings.filter((f) => f.state === "open").length;
+  const resolvedCount = findings.filter((f) => f.state === "resolved").length;
+  const dismissedCount = findings.filter((f) => f.state === "dismissed").length;
+  const shownFindings = findings.filter((f) => (findingFilter === "all" ? true : f.state === findingFilter));
+
   return (
-    <div className="grid gap-4 border-t bg-muted/30 px-4 py-4 lg:grid-cols-2">
-      <div>
-        <h3 className="mb-2 text-sm font-semibold">Before you merge</h3>
-        {report?.items.length ? (
-          <ul className="space-y-1.5 text-sm">
-            {report.items.map((it) => (
-              <li key={it.code + it.text} className={it.done ? "text-muted-foreground line-through" : ""}>
-                <Badge tone={it.kind === "blocker" ? "danger" : it.kind === "should_fix" ? "warning" : "neutral"} className="mr-1.5">
-                  {it.kind.replace("_", " ")}
-                </Badge>
-                {it.url ? (
-                  <a href={it.url} target="_blank" rel="noreferrer" className="hover:underline">
-                    {it.text}
-                  </a>
-                ) : (
-                  it.text
-                )}
+    <div className="grid gap-5 border-t border-border/80 bg-surface-subtle/55 px-5 py-4">
+      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-border/70 pb-3 text-xs text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-2">
+          <span>Merge gate</span>
+          <CodeChip>{pr.merge_gate}</CodeChip>
+          <span className="font-mono tabular-nums text-muted-foreground">threshold ≥{pr.score_threshold}</span>
+          {activity_stale && <StatusPill tone="warning">Activity updated — recompute recommended</StatusPill>}
+        </div>
+        <Button
+          size="xs"
+          variant="outline"
+          busy={busy === "full"}
+          onClick={async () => {
+            const ok = await run("full", () => api.review(pr.repo, pr.pr_number, true), "Full re-review completed");
+            if (ok) {
+              await q.reload();
+              onChanged();
+            }
+          }}
+        >
+          <Sparkles /> Full re-review
+        </Button>
+      </div>
+
+      <div className="grid gap-5 lg:grid-cols-[minmax(0,0.95fr)_minmax(0,1.4fr)]">
+        <div className="grid h-fit gap-4">
+          <div className="surface-panel rounded-xl border border-border bg-card p-4">
+            <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold tracking-tight text-foreground">
+              <ShieldCheck className="size-4 text-primary" /> Before you merge
+            </h3>
+            {report?.items.length ? (
+              <ul className="space-y-2.5 text-sm">
+                {report.items.map((it) => (
+                  <li key={it.code + it.text} className={cn("flex items-start gap-2.5", it.done && "text-muted-foreground line-through")}>
+                    {it.done ? (
+                      <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-success" />
+                    ) : (
+                      <AlertTriangle
+                        className={cn(
+                          "mt-0.5 size-4 shrink-0",
+                          it.kind === "blocker" ? "text-destructive" : it.kind === "should_fix" ? "text-warning" : "text-muted-foreground",
+                        )}
+                      />
+                    )}
+                    <span className="min-w-0 flex-1 text-xs leading-relaxed">
+                      <Badge
+                        tone={it.kind === "blocker" ? "danger" : it.kind === "should_fix" ? "warning" : "neutral"}
+                        className="mr-1.5"
+                      >
+                        {it.kind.replace("_", " ")}
+                      </Badge>
+                      {it.url ? (
+                        <a href={it.url} target="_blank" rel="noreferrer" className="text-foreground hover:text-primary hover:underline">
+                          {it.text}
+                        </a>
+                      ) : (
+                        <span className="text-foreground">{it.text}</span>
+                      )}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <div className="flex items-center gap-2 rounded-lg border border-success/25 bg-success/[0.06] px-3 py-2.5 text-xs font-medium text-success">
+                <CheckCircle2 className="size-4 shrink-0" />
+                All pre-merge checks passed — no blockers detected.
+              </div>
+            )}
+          </div>
+
+          {pre_merge_checks.length > 0 && (
+            <div className="surface-panel rounded-xl border border-border bg-card p-4">
+              <h3 className="mb-2.5 text-sm font-semibold tracking-tight text-foreground">Custom pre-merge checks</h3>
+              <ul className="space-y-2 text-xs">
+                {pre_merge_checks.map((c) => (
+                  <li
+                    key={c.name}
+                    className="flex items-start justify-between gap-2.5 rounded-lg border border-border/70 bg-surface-subtle/65 px-3 py-2"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-medium text-foreground">{c.name}</p>
+                      {c.detail && <p className="mt-0.5 leading-relaxed text-muted-foreground">{c.detail}</p>}
+                    </div>
+                    <StatusPill tone={c.passed ? "success" : c.mode === "error" ? "danger" : "warning"}>
+                      {c.passed ? "pass" : c.mode}
+                    </StatusPill>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {linked_issues.length > 0 && (
+            <div className="surface-panel rounded-xl border border-border bg-card p-4">
+              <h3 className="mb-2.5 flex items-center gap-1.5 text-sm font-semibold tracking-tight text-foreground">
+                <Link2 className="size-4 text-info" /> Linked issues
+              </h3>
+              <ul className="space-y-2 text-xs">
+                {linked_issues.map((iss) => (
+                  <li
+                    key={iss.number}
+                    className="flex items-start justify-between gap-2.5 rounded-lg border border-border/70 bg-surface-subtle/65 px-3 py-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <CodeChip tone="info">#{iss.number}</CodeChip>
+                        {iss.url ? (
+                          <a href={iss.url} target="_blank" rel="noreferrer" className="font-medium text-foreground hover:text-primary hover:underline">
+                            {iss.title}
+                          </a>
+                        ) : (
+                          <span className="font-medium text-foreground">{iss.title}</span>
+                        )}
+                      </div>
+                      {iss.evidence && <p className="mt-1 leading-relaxed text-muted-foreground">{iss.evidence}</p>}
+                    </div>
+                    <StatusPill tone={iss.addressed === "yes" ? "success" : iss.addressed === "partial" ? "warning" : "danger"}>
+                      {iss.addressed}
+                    </StatusPill>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+
+        <div className="grid h-fit gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold tracking-tight text-foreground">Review findings</h3>
+            <Tabs
+              value={findingFilter}
+              onChange={setFindingFilter}
+              items={[
+                { value: "open", label: "Open", count: openCount },
+                { value: "resolved", label: "Resolved", count: resolvedCount },
+                { value: "dismissed", label: "Dismissed", count: dismissedCount },
+                { value: "all", label: "All", count: findings.length },
+              ]}
+            />
+          </div>
+
+          <ul className="space-y-3">
+            {shownFindings.map((f) => {
+              const location = `${f.file}:${f.start_line}${f.end_line > f.start_line ? `-${f.end_line}` : ""}`;
+              return (
+                <li
+                  key={f.fingerprint}
+                  className={cn("surface-panel rounded-xl border border-border border-l-2 bg-card p-4 text-sm", SEV_EDGE[f.severity])}
+                >
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge tone={SEV_TONE[f.severity]}>{f.severity}</Badge>
+                    <Badge>{f.category}</Badge>
+                    {f.source === "tool" && (
+                      <Badge tone="info">
+                        <Wrench className="size-3" /> static scanner
+                      </Badge>
+                    )}
+                    {typeof f.confidence === "number" && (
+                      <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                        {Math.round(f.confidence * 100)}% conf
+                      </span>
+                    )}
+                    {f.state !== "open" && <Badge tone={f.state === "resolved" ? "success" : "neutral"}>{f.state}</Badge>}
+                  </div>
+
+                  <p className="mt-2 font-medium text-foreground">{f.title}</p>
+
+                  <div className="mt-1.5">
+                    {f.url ? (
+                      <a
+                        href={f.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border/80 bg-surface-subtle px-2 py-0.5 font-mono text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
+                      >
+                        <span className="truncate">{location}</span>
+                        <ExternalLink className="size-3 shrink-0" />
+                      </a>
+                    ) : (
+                      <CodeChip copyText={location}>{location}</CodeChip>
+                    )}
+                  </div>
+
+                  {f.body && <p className="mt-2.5 text-xs leading-relaxed whitespace-pre-wrap text-foreground/85">{f.body}</p>}
+
+                  {f.suggestion_patch && <PatchPreview patch={f.suggestion_patch} />}
+
+                  {!!f.learning_ids?.length && (
+                    <div className="mt-2.5 flex flex-wrap gap-1.5">
+                      {f.learning_ids.map((lid) => (
+                        <Badge key={lid} tone="info" className="font-mono">
+                          learning #{lid}
+                        </Badge>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="mt-3.5 flex flex-wrap items-center gap-1.5 border-t border-border/70 pt-2.5">
+                    {f.state === "open" ? (
+                      <>
+                        <Button size="xs" variant="outline" busy={busy === f.fingerprint} onClick={() => setState(f, "resolved")}>
+                          Mark resolved
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          disabled={busy === f.fingerprint}
+                          onClick={() => {
+                            setDismissTarget(f);
+                            setDismissReason("");
+                          }}
+                        >
+                          Dismiss & teach agent
+                        </Button>
+                      </>
+                    ) : (
+                      <Button size="xs" variant="ghost" busy={busy === f.fingerprint} onClick={() => setState(f, "open")}>
+                        Reopen
+                      </Button>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+            {!shownFindings.length && (
+              <li className="rounded-xl border border-dashed border-border bg-card/60 px-4 py-8 text-center text-xs text-muted-foreground">
+                No {findingFilter === "all" ? "" : findingFilter} findings for this pull request.
               </li>
-            ))}
+            )}
           </ul>
-        ) : (
-          <p className="text-sm text-muted-foreground">No checklist items.</p>
-        )}
+        </div>
       </div>
-      <div>
-        <h3 className="mb-2 text-sm font-semibold">Findings ({findings.filter((f) => f.state === "open").length} open)</h3>
-        <ul className="space-y-2">
-          {findings.map((f) => (
-            <li key={f.fingerprint} className="rounded-lg border bg-card p-3 text-sm">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <Badge tone={SEV_TONE[f.severity]}>{f.severity}</Badge>
-                <Badge>{f.category}</Badge>
-                {f.state !== "open" && <Badge tone="success">{f.state}</Badge>}
-                <span className="font-medium">{f.title}</span>
-              </div>
-              <p className="mt-1 font-mono text-xs text-muted-foreground">
-                {f.url ? (
-                  <a href={f.url} target="_blank" rel="noreferrer" className="hover:underline">
-                    {f.file}:{f.start_line}
-                  </a>
-                ) : (
-                  `${f.file}:${f.start_line}`
-                )}
-              </p>
-              <div className="mt-2 flex gap-1.5">
-                {f.state === "open" ? (
-                  <>
-                    <Button size="sm" variant="outline" busy={busy === f.fingerprint} onClick={() => setState(f, "resolved")}>
-                      Resolve
-                    </Button>
-                    <Button size="sm" variant="ghost" disabled={busy === f.fingerprint} onClick={() => setState(f, "dismissed")}>
-                      Dismiss & teach
-                    </Button>
-                  </>
-                ) : (
-                  <Button size="sm" variant="ghost" busy={busy === f.fingerprint} onClick={() => setState(f, "open")}>
-                    Reopen
-                  </Button>
-                )}
-              </div>
-            </li>
-          ))}
-          {!findings.length && <p className="text-sm text-muted-foreground">No findings.</p>}
-        </ul>
-      </div>
+
+      <Dialog
+        open={!!dismissTarget}
+        onClose={() => setDismissTarget(null)}
+        title="Dismiss finding & teach repo memory"
+        description={dismissTarget ? `${dismissTarget.file}:${dismissTarget.start_line} — ${dismissTarget.title}` : undefined}
+      >
+        <form
+          className="grid gap-3.5"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (!dismissTarget) return;
+            const target = dismissTarget;
+            setDismissTarget(null);
+            await setState(target, "dismissed", dismissReason.trim() || undefined);
+          }}
+        >
+          <div>
+            <p className="mb-2 text-xs font-medium text-muted-foreground">Quick reasons</p>
+            <div className="flex flex-wrap gap-1.5">
+              {DISMISS_PRESETS.map((preset) => {
+                const selected = dismissReason === preset;
+                return (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setDismissReason(preset)}
+                    className={cn(
+                      "cursor-pointer rounded-full border px-2.5 py-1 text-xs transition-colors",
+                      selected
+                        ? "border-primary/45 bg-primary/12 text-primary"
+                        : "border-border bg-surface-subtle text-foreground/85 hover:border-ring/40 hover:bg-accent",
+                    )}
+                  >
+                    {preset}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          <Field label="Why should the agent ignore this?" hint="Saved as a suppression pattern in this repository's memory.">
+            <Textarea
+              value={dismissReason}
+              onChange={(e) => setDismissReason(e.target.value)}
+              placeholder="e.g. Raw SQL here is an internal migration script with static inputs only."
+              autoFocus
+            />
+          </Field>
+          <div className="flex justify-end gap-2 border-t border-border/70 pt-3">
+            <Button type="button" variant="outline" onClick={() => setDismissTarget(null)}>
+              Cancel
+            </Button>
+            <Button type="submit" busy={dismissTarget ? busy === dismissTarget.fingerprint : false}>
+              Dismiss & teach
+            </Button>
+          </div>
+        </form>
+      </Dialog>
     </div>
   );
 }

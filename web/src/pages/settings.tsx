@@ -1,14 +1,63 @@
-import { CheckCircle2, ExternalLink, KeyRound, PlugZap } from "lucide-react";
-import { useEffect, useState } from "react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Cpu,
+  Database,
+  ExternalLink,
+  KeyRound,
+  Lock,
+  PlugZap,
+  Server,
+  ShieldCheck,
+  Sparkles,
+  Wand2,
+  Webhook,
+} from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { PageTitle } from "@/components/page";
-import { Badge, Button, Card, CardHeader, ErrorBox, Field, Input, Select, Spinner, Textarea, useAction } from "@/components/ui";
-import { getSelectedBackend, useApi, useQuery } from "@/lib/api";
+import {
+  Badge,
+  Button,
+  CodeChip,
+  ErrorBox,
+  Field,
+  Input,
+  PageSkeleton,
+  SectionCard,
+  Select,
+  Spinner,
+  StatusPill,
+  Textarea,
+  cn,
+  useAction,
+} from "@/components/ui";
+import { activeBackendUrl, useApi, useQuery } from "@/lib/api";
 import { CreateAppCard } from "./github-app";
 
 const PROVIDERS = [
-  { id: "openrouter", label: "OpenRouter", key: "OPENROUTER_API_KEY" },
-  { id: "commandcode", label: "Command Code", key: "COMMANDCODE_API_KEY" },
-  { id: "opencode_go", label: "OpenCode Go", key: "OPENCODE_GO_API_KEY" },
+  {
+    id: "openrouter",
+    label: "OpenRouter",
+    key: "OPENROUTER_API_KEY",
+    presets: [
+      { id: "thinkingmachines/inkling-2-small:free", label: "Inkling 2 Small (free default)" },
+      { id: "openrouter/free", label: "OpenRouter Auto Free" },
+      { id: "anthropic/claude-sonnet-4", label: "Claude Sonnet 4" },
+      { id: "openai/gpt-4.1-mini", label: "GPT-4.1 Mini" },
+    ],
+  },
+  {
+    id: "commandcode",
+    label: "Command Code",
+    key: "COMMANDCODE_API_KEY",
+    presets: [{ id: "openai/deepseek/deepseek-v4-flash", label: "DeepSeek v4 Flash (default)" }],
+  },
+  {
+    id: "opencode_go",
+    label: "OpenCode Go",
+    key: "OPENCODE_GO_API_KEY",
+    presets: [{ id: "openai/kimi-k3", label: "Kimi K3 (default)" }],
+  },
 ];
 
 const SECRET_LABELS: Record<string, string> = {
@@ -23,7 +72,15 @@ const SECRET_LABELS: Record<string, string> = {
   VERCEL_TOKEN: "Vercel token",
 };
 
-const TESTS = ["github", "redis", "openrouter", "commandcode", "opencode_go", "vercel", "upstash_box"];
+const TESTS: { id: string; label: string; group: string }[] = [
+  { id: "github", label: "GitHub API", group: "SCM" },
+  { id: "redis", label: "Redis store", group: "Storage" },
+  { id: "openrouter", label: "OpenRouter", group: "LLM" },
+  { id: "commandcode", label: "Command Code", group: "LLM" },
+  { id: "opencode_go", label: "OpenCode Go", group: "LLM" },
+  { id: "vercel", label: "Vercel Sandbox", group: "Runtime" },
+  { id: "upstash_box", label: "Upstash Box", group: "Runtime" },
+];
 
 export default function SettingsPage() {
   const api = useApi();
@@ -31,6 +88,7 @@ export default function SettingsPage() {
   const app = useQuery(() => api.appHealth());
   const me = useQuery(() => api.me());
   const { busy, run } = useAction();
+
   const [provider, setProvider] = useState("openrouter");
   const [model, setModel] = useState("");
   const [appId, setAppId] = useState("");
@@ -38,6 +96,7 @@ export default function SettingsPage() {
   const [secret, setSecret] = useState({ key: "OPENROUTER_API_KEY", value: "" });
   const [hookBase, setHookBase] = useState("");
   const [tests, setTests] = useState<Record<string, { ok?: boolean; detail?: string }>>({});
+  const secretInputRef = useRef<HTMLInputElement | HTMLTextAreaElement>(null);
 
   useEffect(() => {
     if (!q.data) return;
@@ -48,86 +107,239 @@ export default function SettingsPage() {
     setAppSlug(v.GITHUB_APP_SLUG || "");
   }, [q.data]);
 
+  const backendUrl = activeBackendUrl(me.data);
+
+  const focusSecret = (key: string) => {
+    setSecret({ key, value: "" });
+    setTimeout(() => secretInputRef.current?.focus(), 0);
+  };
+
   const save = async (values: Record<string, string | null>, msg: string) => {
     const out = await run("save", () => api.saveSettings(values), msg);
     if (out) q.setData(out);
     return !!out;
   };
 
-  const test = async (p: string) => {
+  const testOne = async (p: string) => {
     const out = await run(`test:${p}`, () => api.testProvider(p));
-    if (out) setTests((t) => ({ ...t, [p]: { ok: !!out.ok, detail: String(out.details ?? out.detail ?? out.error ?? out.message ?? (out.ok ? "ok" : "failed")) } }));
+    if (out) {
+      setTests((t) => ({
+        ...t,
+        [p]: { ok: !!out.ok, detail: String(out.details ?? out.detail ?? out.error ?? out.message ?? (out.ok ? "ok" : "failed")) },
+      }));
+    }
   };
 
-  if (q.loading && !q.data) return <Spinner />;
+  const testAll = async () => {
+    await run("test:all", async () => {
+      const results = await Promise.allSettled(TESTS.map(async ({ id }) => ({ id, out: await api.testProvider(id) })));
+      const next: Record<string, { ok?: boolean; detail?: string }> = {};
+      for (const r of results) {
+        if (r.status === "fulfilled") {
+          const { id, out } = r.value;
+          next[id] = { ok: !!out.ok, detail: String(out.details ?? out.detail ?? out.error ?? out.message ?? (out.ok ? "ok" : "failed")) };
+        }
+      }
+      setTests((prev) => ({ ...prev, ...next }));
+      return true;
+    }, "Connectivity checks finished");
+  };
+
+  if (q.loading && !q.data) return <PageSkeleton cards={2} />;
   if (q.error) return <ErrorBox error={q.error} onRetry={q.reload} />;
   const s = q.data!;
+  const providerMeta = PROVIDERS.find((p) => p.id === provider) ?? PROVIDERS[0];
+  const providerKeySet = !!s.secrets[providerMeta.key]?.set;
+  const secretEntries = Object.entries(s.secrets);
+  const secretsConfiguredCount = secretEntries.filter(([, v]) => v.set).length;
+  const testedValues = Object.values(tests);
+  const passedTests = testedValues.filter((t) => t.ok).length;
 
   return (
-    <>
-      <PageTitle title="Settings" description="Stored on the backend (secrets encrypted) and applied without a redeploy." />
+    <div className="grid gap-5">
+      <PageTitle
+        eyebrow="Platform"
+        title="Settings"
+        badge={
+          s.persistent ? (
+            <StatusPill tone="success" icon={<Lock />}>
+              {s.encryption ? "Encrypted in Redis" : "Redis-backed"}
+            </StatusPill>
+          ) : (
+            <StatusPill tone="warning">Ephemeral memory</StatusPill>
+          )
+        }
+        description="Encrypted cloud configuration applied immediately on the active backend without a redeploy."
+        meta={
+          <>
+            <CodeChip icon={<Cpu />} tone="info">
+              {providerMeta.label}: {model.trim() || providerMeta.presets[0]?.id || "default"}
+            </CodeChip>
+            {backendUrl && (
+              <CodeChip icon={<Server />} copyText={backendUrl}>
+                {backendUrl}
+              </CodeChip>
+            )}
+          </>
+        }
+      />
+
       {!s.persistent && (
-        <p className="mb-4 rounded-lg border border-warning/40 bg-warning/10 px-4 py-3 text-sm">
-          The backend has no Redis store, so settings saved here are lost on restart. Configure Upstash Redis on the backend first.
-        </p>
+        <div className="flex items-start gap-2.5 rounded-xl border border-warning/35 bg-warning/10 px-4 py-3 text-sm text-warning">
+          <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+          <span>The backend has no Redis store, so settings saved here will be lost on restart. Connect Redis on the backend first.</span>
+        </div>
       )}
-      {s.errors.map((e) => (
-        <ErrorBox key={e} error={e} />
-      ))}
+
+      {s.errors.length > 0 && (
+        <div className="grid gap-2">
+          {s.errors.map((e) => (
+            <ErrorBox key={e} error={e} />
+          ))}
+        </div>
+      )}
 
       <div className="grid gap-6 lg:grid-cols-2">
-        <Card>
-          <CardHeader title="AI model" description="Provider and model used for reviews." />
+        {/* 1. AI Review Model */}
+        <SectionCard
+          icon={<Cpu />}
+          title="AI review model"
+          description="Provider and model used for walkthroughs, findings, and @pr-agent chat."
+          badge={
+            providerKeySet ? (
+              <StatusPill tone="success">Key ready</StatusPill>
+            ) : (
+              <StatusPill tone="warning">Key missing</StatusPill>
+            )
+          }
+        >
           <form
-            className="grid gap-3 p-5"
+            className="grid gap-4"
             onSubmit={(e) => {
               e.preventDefault();
-              void save({ LLM_PROVIDER: provider, LLM_MODEL: model.trim() || null }, "Model saved");
+              void save({ LLM_PROVIDER: provider, LLM_MODEL: model.trim() || null }, "AI model saved");
             }}
           >
             <Field label="Provider">
-              <Select value={provider} onChange={(e) => setProvider(e.target.value)}>
-                {PROVIDERS.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.label} {s.secrets[p.key]?.set ? "" : "(no key)"}
-                  </option>
-                ))}
-              </Select>
+              <div className="flex gap-2">
+                <Select value={provider} onChange={(e) => setProvider(e.target.value)} className="flex-1">
+                  {PROVIDERS.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label} {s.secrets[p.key]?.set ? "" : "(key not set)"}
+                    </option>
+                  ))}
+                </Select>
+                {!providerKeySet && (
+                  <Button type="button" size="sm" variant="subtle" onClick={() => focusSecret(providerMeta.key)}>
+                    <KeyRound /> Set API key
+                  </Button>
+                )}
+              </div>
             </Field>
-            <Field label="Model" hint="Empty = backend default">
-              <Input value={model} onChange={(e) => setModel(e.target.value)} placeholder="thinkingmachines/inkling-2-small:free" />
+
+            <Field label="Model ID" hint="Leave blank to use the provider's built-in free default.">
+              <Input
+                value={model}
+                onChange={(e) => setModel(e.target.value)}
+                placeholder={providerMeta.presets[0]?.id ?? ""}
+                className="font-mono text-xs"
+              />
             </Field>
-            <div>
+
+            <div className="grid gap-2">
+              <span className="text-xs font-medium text-muted-foreground">Quick model presets</span>
+              <div className="flex flex-wrap gap-1.5">
+                {providerMeta.presets.map((preset) => {
+                  const active = model === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => setModel(preset.id)}
+                      className={cn(
+                        "cursor-pointer rounded-full border px-2.5 py-1 text-xs font-medium transition-colors",
+                        active
+                          ? "border-primary/60 bg-primary/12 text-primary"
+                          : "border-border bg-surface-subtle/60 text-muted-foreground hover:border-border/90 hover:text-foreground",
+                      )}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 border-t border-border/80 pt-3">
               <Button type="submit" busy={busy === "save"}>
-                Save
+                <Sparkles /> Save model
               </Button>
+              {model && (
+                <Button type="button" variant="ghost" onClick={() => setModel("")}>
+                  Reset to default
+                </Button>
+              )}
             </div>
           </form>
-        </Card>
+        </SectionCard>
 
-        <Card>
-          <CardHeader title="Secrets" description="Write-only: values are never shown again." />
-          <div className="divide-y">
-            {Object.entries(s.secrets).map(([k, v]) => (
-              <div key={k} className="flex items-center justify-between gap-2 px-5 py-2 text-sm">
-                <span className="flex items-center gap-2">
-                  <KeyRound className="size-3.5 text-muted-foreground" /> {SECRET_LABELS[k] ?? k}
-                </span>
-                <span className="flex gap-1">
-                  {v.set ? <Badge tone="success">set</Badge> : <Badge>not set</Badge>}
-                  {v.cloud && <Badge tone="info">dashboard</Badge>}
-                </span>
-              </div>
-            ))}
+        {/* 2. Encrypted Secrets Vault */}
+        <SectionCard
+          icon={<KeyRound />}
+          title="Encrypted secrets"
+          description="Write-only (Fernet-encrypted in Redis). Click any row to set or update."
+          badge={
+            <Badge tone="neutral" className="font-mono tabular-nums">
+              {secretsConfiguredCount}/{secretEntries.length} set
+            </Badge>
+          }
+          padded={false}
+        >
+          <div className="max-h-64 divide-y divide-border/70 overflow-y-auto">
+            {secretEntries.map(([k, v]) => {
+              const isSelected = secret.key === k;
+              return (
+                <div
+                  key={k}
+                  className={cn(
+                    "flex items-center justify-between gap-2 px-5 py-2.5 text-sm transition-colors hover:bg-surface-subtle/60",
+                    isSelected && "bg-primary/5",
+                  )}
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <KeyRound className={cn("size-3.5 shrink-0", v.set ? "text-success" : "text-muted-foreground")} />
+                    <div className="min-w-0">
+                      <p className="truncate text-xs font-medium text-foreground">{SECRET_LABELS[k] ?? k}</p>
+                      <p className="truncate font-mono text-[11px] text-muted-foreground">{k}</p>
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {v.set ? (
+                      <Badge tone="success" dot>
+                        set
+                      </Badge>
+                    ) : (
+                      <Badge>not set</Badge>
+                    )}
+                    {v.cloud && <Badge tone="info">dashboard</Badge>}
+                    <Button size="xs" variant={isSelected ? "subtle" : "ghost"} onClick={() => focusSecret(k)}>
+                      {v.set ? "Update" : "Set"}
+                    </Button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
           <form
-            className="grid gap-3 border-t p-5"
+            className="grid gap-3 border-t border-border/80 bg-surface-subtle/50 p-5"
             onSubmit={(e) => {
               e.preventDefault();
-              void save({ [secret.key]: secret.value.trim() || null }, secret.value.trim() ? "Secret saved" : "Secret removed").then((ok) => ok && setSecret((x) => ({ ...x, value: "" })));
+              void save({ [secret.key]: secret.value.trim() || null }, secret.value.trim() ? "Secret saved" : "Secret cleared").then(
+                (ok) => ok && setSecret((x) => ({ ...x, value: "" })),
+              );
             }}
           >
-            <Field label="Set or replace a secret" hint="Leave the value empty to remove a secret saved from here.">
+            <Field label="Selected secret" hint="Submit an empty value to clear a dashboard-saved secret.">
               <Select value={secret.key} onChange={(e) => setSecret({ key: e.target.value, value: "" })}>
                 {Object.keys(s.secrets).map((k) => (
                   <option key={k} value={k}>
@@ -137,84 +349,149 @@ export default function SettingsPage() {
               </Select>
             </Field>
             {secret.key === "GITHUB_APP_PRIVATE_KEY" ? (
-              <Textarea value={secret.value} onChange={(e) => setSecret((x) => ({ ...x, value: e.target.value }))} placeholder="-----BEGIN RSA PRIVATE KEY-----" autoComplete="off" spellCheck={false} />
+              <Textarea
+                ref={secretInputRef as React.RefObject<HTMLTextAreaElement>}
+                value={secret.value}
+                onChange={(e) => setSecret((x) => ({ ...x, value: e.target.value }))}
+                placeholder="-----BEGIN RSA PRIVATE KEY-----"
+                autoComplete="off"
+                spellCheck={false}
+                className="font-mono text-xs"
+              />
             ) : (
-              <Input type="password" value={secret.value} onChange={(e) => setSecret((x) => ({ ...x, value: e.target.value }))} autoComplete="off" />
+              <Input
+                ref={secretInputRef as React.RefObject<HTMLInputElement>}
+                type="password"
+                value={secret.value}
+                onChange={(e) => setSecret((x) => ({ ...x, value: e.target.value }))}
+                placeholder="Paste secret value…"
+                autoComplete="off"
+                className="font-mono text-xs"
+              />
             )}
-            <div>
-              <Button type="submit" busy={busy === "save"}>
-                Save secret
+            <div className="flex items-center justify-between gap-2">
+              <Button type="submit" variant={secret.value.trim() ? "primary" : "outline"} busy={busy === "save"}>
+                {secret.value.trim() ? "Save secret" : "Clear secret"}
               </Button>
+              <span className="font-mono text-[11px] text-muted-foreground">{secret.key}</span>
             </div>
           </form>
-        </Card>
+        </SectionCard>
 
-        {app.data && !app.data.ok && (me.data?.backends ?? []).length > 0 && (app.data.problems ?? []).some((p) => /credentials are not set/i.test(p)) && (
-          <CreateAppCard
-            webhookBase={(() => {
-              const list = me.data?.backends ?? [];
-              const chosen = getSelectedBackend();
-              return (list.find((b) => b.id === chosen) ?? list.find((b) => b.id === me.data?.defaultBackend) ?? list[0])?.url ?? null;
-            })()}
-          />
-        )}
+        {/* 3. Conditional 1-click GitHub App onboarding */}
+        {app.data && !app.data.configured && backendUrl && <CreateAppCard webhookBase={backendUrl} />}
 
-        <Card>
-          <CardHeader
-            title="GitHub App"
-            description={app.data?.name ? `${app.data.name}${app.data.slug ? ` · @${app.data.slug}` : ""}` : "Credentials used to review and post checks."}
-            actions={
-              app.data?.html_url && (
+        {/* 4. GitHub App & Webhook Diagnostics */}
+        <SectionCard
+          icon={<ShieldCheck />}
+          title="GitHub App"
+          description={app.data?.name ? `${app.data.name}${app.data.slug ? ` · @${app.data.slug}` : ""}` : "Bot identity used for Check Runs, inline reviews, and webhooks."}
+          badge={
+            app.data?.ok ? (
+              <StatusPill tone="success">Healthy</StatusPill>
+            ) : app.data?.configured ? (
+              <StatusPill tone="warning">Needs attention</StatusPill>
+            ) : undefined
+          }
+          actions={
+            <>
+              {app.data?.configured && (
+                <Button
+                  size="sm"
+                  busy={busy === "auto-setup"}
+                  onClick={async () => {
+                    const res = await run(
+                      "auto-setup",
+                      () => api.autoSetupGitHubApp({ force_webhook: true, enable_repos: false }),
+                      "GitHub App auto-configured (webhook & default agent verified)",
+                    );
+                    if (res) void app.reload();
+                  }}
+                >
+                  <Sparkles /> Auto-configure
+                </Button>
+              )}
+              {app.data?.html_url && (
                 <a href={app.data.html_url} target="_blank" rel="noreferrer">
                   <Button size="sm" variant="outline">
-                    Open <ExternalLink />
+                    Open on GitHub <ExternalLink />
                   </Button>
                 </a>
-              )
-            }
-          />
-          <div className="grid gap-3 p-5">
+              )}
+            </>
+          }
+        >
+          <div className="grid gap-4">
             {app.loading && !app.data ? (
-              <Spinner />
+              <Spinner label="Checking GitHub App health…" />
             ) : app.data?.ok ? (
-              <p className="flex items-center gap-2 text-sm text-success">
-                <CheckCircle2 className="size-4" /> Healthy · webhook {app.data.webhook_url}
-              </p>
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-success/30 bg-success/10 px-3.5 py-2.5 text-xs text-success">
+                <span className="flex items-center gap-2 font-medium">
+                  <CheckCircle2 className="size-4 shrink-0" /> Healthy webhook delivery
+                </span>
+                {app.data.webhook_url && (
+                  <CodeChip copyText={app.data.webhook_url} icon={<Webhook />} className="text-[11px]">
+                    {app.data.webhook_url}
+                  </CodeChip>
+                )}
+              </div>
             ) : (
-              <ul className="space-y-1 text-sm text-warning">
+              <ul className="space-y-1 rounded-lg border border-warning/30 bg-warning/10 px-3.5 py-2.5 text-xs text-warning">
                 {(app.data?.problems ?? [app.error ?? "unknown"]).map((p) => (
-                  <li key={p}>• {p}</li>
+                  <li key={p} className="flex items-start gap-2">
+                    <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                    <span>{p}</span>
+                  </li>
                 ))}
               </ul>
             )}
+
             <form
               className="grid gap-3 sm:grid-cols-2"
               onSubmit={(e) => {
                 e.preventDefault();
-                void save({ GITHUB_APP_ID: appId.trim() || null, GITHUB_APP_SLUG: appSlug.trim() || null }, "GitHub App saved").then((ok) => { if (ok) void app.reload(); });
+                void save({ GITHUB_APP_ID: appId.trim() || null, GITHUB_APP_SLUG: appSlug.trim() || null }, "GitHub App saved").then((ok) => {
+                  if (ok) void app.reload();
+                });
               }}
             >
-              <Field label="App id">
-                <Input value={appId} onChange={(e) => setAppId(e.target.value)} inputMode="numeric" />
+              <Field label="App ID">
+                <Input value={appId} onChange={(e) => setAppId(e.target.value)} inputMode="numeric" placeholder="123456" className="font-mono" />
               </Field>
               <Field label="App slug">
-                <Input value={appSlug} onChange={(e) => setAppSlug(e.target.value)} />
+                <Input value={appSlug} onChange={(e) => setAppSlug(e.target.value)} placeholder="helios-pr-agent" className="font-mono" />
               </Field>
               <div className="sm:col-span-2">
                 <Button type="submit" variant="outline" busy={busy === "save"}>
-                  Save App id
+                  Save App identity
                 </Button>
               </div>
             </form>
+
             <form
-              className="grid gap-2 border-t pt-3"
+              className="grid gap-2.5 border-t border-border/80 pt-4"
               onSubmit={(e) => {
                 e.preventDefault();
-                void run("hook", () => api.fixWebhook(hookBase.trim()), "Webhook URL updated").then((ok) => { if (ok) void app.reload(); });
+                void run("hook", () => api.fixWebhook(hookBase.trim()), "Webhook URL updated").then((ok) => {
+                  if (ok) void app.reload();
+                });
               }}
             >
-              <Field label="Point the App's webhook at" hint="Your backend or the edge Worker in cloudflare-worker/ (…/webhooks/github is appended).">
-                <Input value={hookBase} onChange={(e) => setHookBase(e.target.value)} placeholder="https://helios-pr-agent-edge.you.workers.dev" type="url" />
+              <Field label="Point the App's webhook at" hint="Your backend or edge Worker base URL (/webhooks/github is appended automatically).">
+                <div className="flex gap-2">
+                  <Input
+                    value={hookBase}
+                    onChange={(e) => setHookBase(e.target.value)}
+                    placeholder="https://helios-pr-agent-edge.you.workers.dev"
+                    type="url"
+                    className="font-mono text-xs"
+                  />
+                  {backendUrl && (
+                    <Button type="button" variant="outline" size="sm" onClick={() => setHookBase(backendUrl)} title="Use current backend URL">
+                      <Wand2 /> Auto-fill
+                    </Button>
+                  )}
+                </div>
               </Field>
               <div>
                 <Button type="submit" variant="outline" disabled={!hookBase.startsWith("https://")} busy={busy === "hook"}>
@@ -223,29 +500,57 @@ export default function SettingsPage() {
               </div>
             </form>
           </div>
-        </Card>
+        </SectionCard>
 
-        <Card>
-          <CardHeader title="Connectivity" description="Live checks run on the backend. Nothing secret is returned." />
-          <div className="divide-y">
-            {TESTS.map((p) => (
-              <div key={p} className="flex flex-wrap items-center justify-between gap-2 px-5 py-2.5 text-sm">
-                <span className="font-medium">{p}</span>
-                <span className="flex min-w-0 items-center gap-2">
-                  {tests[p] && (
-                    <Badge tone={tests[p].ok ? "success" : "danger"} className="max-w-56 truncate" title={tests[p].detail}>
-                      {tests[p].detail}
-                    </Badge>
-                  )}
-                  <Button size="sm" variant="outline" busy={busy === `test:${p}`} onClick={() => test(p)}>
-                    <PlugZap /> Test
-                  </Button>
-                </span>
-              </div>
-            ))}
+        {/* 5. Live Connectivity Matrix */}
+        <SectionCard
+          icon={<Database />}
+          title="Live connectivity"
+          description="Run live checks from the backend without exposing secrets."
+          badge={
+            testedValues.length > 0 ? (
+              <Badge tone={passedTests === testedValues.length ? "success" : "warning"} className="font-mono tabular-nums">
+                {passedTests}/{testedValues.length} passed
+              </Badge>
+            ) : undefined
+          }
+          actions={
+            <Button size="sm" variant="outline" busy={busy === "test:all"} onClick={testAll}>
+              <PlugZap /> Test all
+            </Button>
+          }
+          padded={false}
+        >
+          <div className="divide-y divide-border/70">
+            {TESTS.map(({ id, label, group }) => {
+              const result = tests[id];
+              return (
+                <div key={id} className="flex flex-wrap items-center justify-between gap-2 px-5 py-3 text-sm transition-colors hover:bg-surface-subtle/50">
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <span className="font-medium text-foreground">{label}</span>
+                    <span className="rounded bg-surface-subtle px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">{group}</span>
+                  </div>
+                  <div className="flex min-w-0 items-center gap-2">
+                    {result && (
+                      <Badge
+                        tone={result.ok ? "success" : "danger"}
+                        dot
+                        className="max-w-56 truncate font-mono text-[11px]"
+                        title={result.detail}
+                      >
+                        {result.detail}
+                      </Badge>
+                    )}
+                    <Button size="xs" variant="outline" busy={busy === `test:${id}`} onClick={() => testOne(id)}>
+                      <PlugZap /> Test
+                    </Button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
-        </Card>
+        </SectionCard>
       </div>
-    </>
+    </div>
   );
 }

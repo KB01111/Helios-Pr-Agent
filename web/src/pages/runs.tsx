@@ -1,13 +1,45 @@
 import { useUser } from "@clerk/react";
-import { RefreshCw } from "lucide-react";
-import { useState } from "react";
+import {
+  AlertTriangle,
+  Bot,
+  CheckCheck,
+  CheckCircle2,
+  Clock,
+  ExternalLink,
+  GitCommitHorizontal,
+  PlayCircle,
+  RefreshCw,
+  Search,
+  Terminal,
+  X,
+} from "lucide-react";
+import { useMemo, useState } from "react";
 import { PageTitle } from "@/components/page";
-import { Badge, Button, Card, Dialog, Empty, ErrorBox, Select, Spinner, relTime, useAction } from "@/components/ui";
+import {
+  Badge,
+  Button,
+  Card,
+  CodeChip,
+  CopyButton,
+  Dialog,
+  Empty,
+  ErrorBox,
+  FilterBar,
+  Input,
+  KpiCard,
+  PageSkeleton,
+  StatusPill,
+  Tabs,
+  cn,
+  relTime,
+  useAction,
+} from "@/components/ui";
 import { useApi, useQuery, type Run } from "@/lib/api";
 
 const STATUS_TONE: Record<string, "success" | "warning" | "danger" | "info" | "neutral"> = {
   succeeded: "success",
   completed: "success",
+  completed_no_comment: "success",
   done: "success",
   queued: "warning",
   approved: "info",
@@ -16,94 +48,465 @@ const STATUS_TONE: Record<string, "success" | "warning" | "danger" | "info" | "n
   error: "danger",
 };
 
+function bucketStatus(s: string): "queued" | "running" | "completed" | "failed" | "other" {
+  const low = s.toLowerCase();
+  if (low === "queued") return "queued";
+  if (low === "running" || low === "approved") return "running";
+  if (low === "completed" || low === "succeeded" || low === "done" || low === "completed_no_comment") return "completed";
+  if (low === "failed" || low === "error") return "failed";
+  return "other";
+}
+
+function firstErrorDiagnostic(r: Run): string | null {
+  if (typeof r.error === "string" && r.error.trim()) return r.error.trim();
+  const match = (r.logs ?? []).find((line) => /error|failed|aborting|exception|traceback/i.test(line));
+  return match ?? null;
+}
+
+function formatDuration(r: Run): string | null {
+  if (typeof r.duration_ms === "number" && Number.isFinite(r.duration_ms)) {
+    return r.duration_ms < 1000 ? `${Math.round(r.duration_ms)}ms` : `${(r.duration_ms / 1000).toFixed(1)}s`;
+  }
+  if (typeof r.duration_s === "number" && Number.isFinite(r.duration_s)) {
+    return `${r.duration_s.toFixed(1)}s`;
+  }
+  if (typeof r.finished_at === "string" && r.created_at) {
+    const start = Date.parse(r.created_at);
+    const end = Date.parse(r.finished_at);
+    if (!Number.isNaN(start) && !Number.isNaN(end) && end >= start) {
+      const sec = (end - start) / 1000;
+      return sec < 60 ? `${sec.toFixed(1)}s` : `${Math.floor(sec / 60)}m ${Math.round(sec % 60)}s`;
+    }
+  }
+  return null;
+}
+
 export default function RunsPage() {
   const api = useApi();
   const { user } = useUser();
-  const q = useQuery(() => api.runs(200));
+  const q = useQuery(async () => {
+    const [runs, agents] = await Promise.allSettled([api.runs(200), api.agents()]);
+    if (runs.status === "rejected") throw runs.reason;
+    const agentNames = new Map<string, string>();
+    if (agents.status === "fulfilled") agents.value.forEach((a) => agentNames.set(a.id, a.name));
+    return { runs: runs.value, agentNames };
+  });
   const { busy, run } = useAction();
-  const [status, setStatus] = useState("");
+  const [tab, setTab] = useState<"all" | "queued" | "running" | "completed" | "failed">("all");
+  const [search, setSearch] = useState("");
   const [detail, setDetail] = useState<Run | null>(null);
+  const [detailTab, setDetailTab] = useState<"logs" | "json">("logs");
 
-  const rows = (q.data ?? []).filter((r) => !status || r.status === status);
-  const statuses = Array.from(new Set((q.data ?? []).map((r) => r.status))).sort();
+  const runs = q.data?.runs ?? [];
+  const agentNames = q.data?.agentNames ?? new Map<string, string>();
   const approver = user?.primaryEmailAddress?.emailAddress ?? user?.username ?? user?.id ?? "dashboard";
 
+  const counts = useMemo(() => {
+    const c = { all: runs.length, queued: 0, running: 0, completed: 0, failed: 0 };
+    for (const r of runs) {
+      const b = bucketStatus(r.status);
+      if (b !== "other") c[b]++;
+    }
+    return c;
+  }, [runs]);
+
+  const queuedRuns = useMemo(() => runs.filter((r) => r.status === "queued"), [runs]);
+
+  const visible = useMemo(() => {
+    const needle = search.trim().toLowerCase();
+    return runs.filter((r) => {
+      if (tab !== "all" && bucketStatus(r.status) !== tab) return false;
+      if (!needle) return true;
+      const agentLabel = (agentNames.get(r.agent_id) ?? r.agent_id).toLowerCase();
+      return (
+        r.repo.toLowerCase().includes(needle) ||
+        `#${r.pr_number}`.includes(needle) ||
+        agentLabel.includes(needle) ||
+        r.run_id.toLowerCase().includes(needle)
+      );
+    });
+  }, [runs, tab, search, agentNames]);
+
+  const approveAll = async () => {
+    const ok = await run(
+      "approve-all",
+      async () => {
+        for (const r of queuedRuns) await api.approveRun(r.run_id, approver);
+        return true;
+      },
+      `Approved ${queuedRuns.length} queued run${queuedRuns.length === 1 ? "" : "s"}`,
+    );
+    if (ok) await q.reload();
+  };
+
+  const approveSingle = async (r: Run) => {
+    const updated = await run(r.run_id, () => api.approveRun(r.run_id, approver), "Run approved");
+    if (updated) {
+      if (detail?.run_id === r.run_id) setDetail(updated);
+      await q.reload();
+    }
+  };
+
+  if (q.loading && !q.data) return <PageSkeleton cards={4} />;
+
+  const detailError = detail ? firstErrorDiagnostic(detail) : null;
+  const detailDuration = detail ? formatDuration(detail) : null;
+
   return (
-    <>
+    <div className="grid gap-5">
       <PageTitle
-        title="Runs"
-        description="Every review the agent started. Queued runs wait for approval when autonomy requires it."
+        title="Review runs"
+        badge={
+          <Badge tone={counts.failed > 0 ? "danger" : counts.queued > 0 ? "warning" : "neutral"} className="font-mono tabular-nums">
+            {counts.all} recorded
+          </Badge>
+        }
+        description="Pipeline execution log, live diagnostics, and queued runs awaiting manual approval."
+        className="mb-0"
         actions={
           <>
-            <Select value={status} onChange={(e) => setStatus(e.target.value)} aria-label="Status filter">
-              <option value="">All statuses</option>
-              {statuses.map((s) => (
-                <option key={s}>{s}</option>
-              ))}
-            </Select>
+            {queuedRuns.length > 1 && (
+              <Button busy={busy === "approve-all"} onClick={approveAll}>
+                <CheckCheck /> Approve all queued ({queuedRuns.length})
+              </Button>
+            )}
             <Button variant="outline" onClick={q.reload} busy={q.loading}>
               <RefreshCw /> Refresh
             </Button>
           </>
         }
       />
-      <Card>
-        {q.loading && !q.data ? (
-          <Spinner />
-        ) : q.error ? (
-          <ErrorBox error={q.error} onRetry={q.reload} />
-        ) : !rows.length ? (
-          <Empty title="No runs" />
+
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <KpiCard
+          label="Total runs"
+          value={counts.all}
+          hint={counts.running > 0 ? `${counts.running} active now` : "Last 200 executions"}
+          icon={<PlayCircle />}
+          tone="accent"
+          onClick={() => setTab("all")}
+          className={tab === "all" ? "border-primary/45" : undefined}
+        />
+        <KpiCard
+          label="Queued"
+          value={counts.queued}
+          hint={counts.queued > 0 ? "Waiting for approval" : "Queue clear"}
+          icon={<Clock />}
+          tone={counts.queued > 0 ? "warning" : "neutral"}
+          onClick={() => setTab("queued")}
+          className={tab === "queued" ? "border-warning/50" : undefined}
+        />
+        <KpiCard
+          label="Completed"
+          value={counts.completed}
+          hint={counts.all > 0 ? `${Math.round((counts.completed / counts.all) * 100)}% completion rate` : "No runs yet"}
+          icon={<CheckCircle2 />}
+          tone="success"
+          onClick={() => setTab("completed")}
+          className={tab === "completed" ? "border-success/50" : undefined}
+        />
+        <KpiCard
+          label="Failed"
+          value={counts.failed}
+          hint={counts.failed > 0 ? "Inspect error logs" : "No recent failures"}
+          icon={<AlertTriangle />}
+          tone={counts.failed > 0 ? "danger" : "neutral"}
+          onClick={() => setTab("failed")}
+          className={tab === "failed" ? "border-destructive/50" : undefined}
+        />
+      </div>
+
+      <FilterBar
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative w-full sm:w-64">
+              <Search className="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground" />
+              <Input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search repo, #PR, agent, run ID…"
+                className="pl-9"
+              />
+            </div>
+            {(tab !== "all" || search.trim().length > 0) && (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => {
+                  setTab("all");
+                  setSearch("");
+                }}
+              >
+                <X /> Clear
+              </Button>
+            )}
+          </div>
+        }
+      >
+        <Tabs
+          value={tab}
+          onChange={setTab}
+          items={[
+            { value: "all", label: "All", count: counts.all },
+            { value: "queued", label: "Queued", count: counts.queued },
+            { value: "running", label: "Running", count: counts.running },
+            { value: "completed", label: "Completed", count: counts.completed },
+            { value: "failed", label: "Failed", count: counts.failed },
+          ]}
+        />
+      </FilterBar>
+
+      <Card className="overflow-hidden">
+        {q.error ? (
+          <div className="p-4">
+            <ErrorBox error={q.error} onRetry={q.reload} />
+          </div>
+        ) : !visible.length ? (
+          <Empty
+            title={runs.length ? "No runs match your filter" : "No runs recorded yet"}
+            icon={<PlayCircle className="size-5" />}
+            action={
+              runs.length ? (
+                <Button
+                  variant="outline"
+                  onClick={() => {
+                    setTab("all");
+                    setSearch("");
+                  }}
+                >
+                  Reset filters
+                </Button>
+              ) : undefined
+            }
+          >
+            {runs.length
+              ? "Switch to All statuses or clear the search query."
+              : "Runs appear automatically when GitHub webhooks or manual pull request reviews execute."}
+          </Empty>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
-              <thead className="border-b text-left text-xs text-muted-foreground">
+              <thead className="border-b border-border/80 bg-surface-subtle/70 text-left text-xs text-muted-foreground">
                 <tr>
                   <th className="px-4 py-2.5 font-medium">Pull request</th>
-                  <th className="px-2 py-2.5 font-medium">Agent</th>
-                  <th className="px-2 py-2.5 font-medium">Status</th>
-                  <th className="px-2 py-2.5 font-medium">Created</th>
-                  <th className="px-4 py-2.5" />
+                  <th className="px-2.5 py-2.5 font-medium">Commit</th>
+                  <th className="px-2.5 py-2.5 font-medium">Agent</th>
+                  <th className="px-2.5 py-2.5 font-medium">Status</th>
+                  <th className="px-2.5 py-2.5 font-medium">Findings</th>
+                  <th className="px-2.5 py-2.5 font-medium">Created</th>
+                  <th className="px-4 py-2.5 text-right font-medium">Actions</th>
                 </tr>
               </thead>
-              <tbody className="divide-y">
-                {rows.map((r) => (
-                  <tr key={r.run_id} className="hover:bg-muted/40">
-                    <td className="px-4 py-2.5">
-                      <a href={`https://github.com/${r.repo}/pull/${r.pr_number}`} target="_blank" rel="noreferrer" className="font-medium hover:underline">
-                        {r.repo}#{r.pr_number}
-                      </a>
-                      <span className="ml-2 font-mono text-xs text-muted-foreground">{String(r.sha ?? "").slice(0, 7)}</span>
-                    </td>
-                    <td className="px-2 py-2.5 text-muted-foreground">{r.agent_id}</td>
-                    <td className="px-2 py-2.5">
-                      <Badge tone={STATUS_TONE[r.status] ?? "neutral"}>{r.status}</Badge>
-                    </td>
-                    <td className="px-2 py-2.5 text-muted-foreground" title={r.created_at}>
-                      {relTime(r.created_at)}
-                    </td>
-                    <td className="px-4 py-2.5">
-                      <div className="flex justify-end gap-1.5">
-                        {r.status === "queued" && (
-                          <Button size="sm" busy={busy === r.run_id} onClick={async () => (await run(r.run_id, () => api.approveRun(r.run_id, approver), "Run approved")) && q.reload()}>
-                            Approve
-                          </Button>
+              <tbody className="divide-y divide-border/75">
+                {visible.map((r) => {
+                  const findingsCount = typeof r.findings_count === "number" ? r.findings_count : null;
+                  const tone = STATUS_TONE[r.status] ?? "neutral";
+                  const bucket = bucketStatus(r.status);
+                  const errLine = bucket === "failed" ? firstErrorDiagnostic(r) : null;
+                  const duration = formatDuration(r);
+                  const agentLabel = agentNames.get(r.agent_id) ?? r.agent_id;
+
+                  return (
+                    <tr key={r.run_id} className="transition-colors hover:bg-surface-subtle/45">
+                      <td className="px-4 py-3">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <a
+                            href={`https://github.com/${r.repo}/pull/${r.pr_number}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1.5 font-mono text-xs font-medium text-foreground hover:text-primary hover:underline"
+                          >
+                            <span>
+                              {r.repo}#{r.pr_number}
+                            </span>
+                            <ExternalLink className="size-3 text-muted-foreground" />
+                          </a>
+                          {r.action && (
+                            <span className="rounded-md bg-surface-subtle px-1.5 py-0.5 text-[11px] text-muted-foreground ring-1 ring-inset ring-border/70">
+                              {r.action}
+                            </span>
+                          )}
+                        </div>
+                        {errLine && (
+                          <p className="mt-1 max-w-md truncate font-mono text-[11px] text-destructive" title={errLine}>
+                            {errLine}
+                          </p>
                         )}
-                        <Button size="sm" variant="ghost" onClick={() => setDetail(r)}>
-                          Details
-                        </Button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                      <td className="px-2.5 py-3">
+                        {r.sha ? (
+                          <CodeChip icon={<GitCommitHorizontal />} copyText={String(r.sha)} title={`Copy SHA ${r.sha}`}>
+                            {String(r.sha).slice(0, 7)}
+                          </CodeChip>
+                        ) : (
+                          <span className="font-mono text-xs text-muted-foreground">—</span>
+                        )}
+                      </td>
+                      <td className="px-2.5 py-3">
+                        <CodeChip icon={<Bot />} className="max-w-44">
+                          {agentLabel}
+                        </CodeChip>
+                      </td>
+                      <td className="px-2.5 py-3">
+                        <StatusPill tone={tone} pulse={bucket === "running" || bucket === "queued"}>
+                          {r.status}
+                        </StatusPill>
+                      </td>
+                      <td className="px-2.5 py-3 font-mono text-xs tabular-nums text-muted-foreground">
+                        {findingsCount !== null ? (
+                          <span className={findingsCount > 0 ? "font-medium text-foreground" : undefined}>{findingsCount} found</span>
+                        ) : (
+                          "—"
+                        )}
+                      </td>
+                      <td className="px-2.5 py-3 font-mono text-xs tabular-nums text-muted-foreground" title={r.created_at}>
+                        <div>{relTime(r.created_at)}</div>
+                        {duration && <div className="text-[11px] text-muted-foreground/75">{duration}</div>}
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="flex justify-end gap-1.5">
+                          {r.status === "queued" && (
+                            <Button size="xs" busy={busy === r.run_id} onClick={() => void approveSingle(r)}>
+                              Approve
+                            </Button>
+                          )}
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            onClick={() => {
+                              setDetail(r);
+                              setDetailTab("logs");
+                            }}
+                          >
+                            <Terminal /> Logs
+                          </Button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         )}
       </Card>
-      <Dialog open={!!detail} onClose={() => setDetail(null)} title={`Run ${detail?.run_id ?? ""}`} wide>
-        <pre className="max-h-[60vh] overflow-auto rounded-md bg-muted p-3 text-xs whitespace-pre-wrap">{detail ? JSON.stringify(detail, null, 2) : ""}</pre>
+
+      <Dialog
+        open={!!detail}
+        onClose={() => setDetail(null)}
+        title={detail ? `${detail.repo}#${detail.pr_number}` : "Run details"}
+        description={detail ? `Run ${detail.run_id} (${agentNames.get(detail.agent_id) ?? detail.agent_id})` : undefined}
+        wide
+      >
+        {detail && (
+          <div className="grid gap-4">
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+              <div className="rounded-lg border border-border/80 bg-surface-subtle/70 px-3 py-2.5">
+                <p className="text-[11px] text-muted-foreground">Status</p>
+                <div className="mt-1.5">
+                  <StatusPill
+                    tone={STATUS_TONE[detail.status] ?? "neutral"}
+                    pulse={bucketStatus(detail.status) === "running" || bucketStatus(detail.status) === "queued"}
+                  >
+                    {detail.status}
+                  </StatusPill>
+                </div>
+              </div>
+              <div className="rounded-lg border border-border/80 bg-surface-subtle/70 px-3 py-2.5">
+                <p className="text-[11px] text-muted-foreground">Commit</p>
+                <div className="mt-1.5">
+                  {detail.sha ? (
+                    <CodeChip copyText={String(detail.sha)}>{String(detail.sha).slice(0, 10)}</CodeChip>
+                  ) : (
+                    <span className="font-mono text-xs font-medium text-muted-foreground">—</span>
+                  )}
+                </div>
+              </div>
+              <div className="rounded-lg border border-border/80 bg-surface-subtle/70 px-3 py-2.5">
+                <p className="text-[11px] text-muted-foreground">Action</p>
+                <p className="mt-1.5 truncate font-mono text-xs font-medium text-foreground">{detail.action || "—"}</p>
+              </div>
+              <div className="rounded-lg border border-border/80 bg-surface-subtle/70 px-3 py-2.5">
+                <p className="text-[11px] text-muted-foreground">Created</p>
+                <p className="mt-1.5 font-mono text-xs font-medium tabular-nums text-foreground" title={detail.created_at}>
+                  {relTime(detail.created_at)}
+                  {detailDuration ? ` (${detailDuration})` : ""}
+                </p>
+              </div>
+            </div>
+
+            {detailError && bucketStatus(detail.status) === "failed" && (
+              <div className="flex items-start gap-2.5 rounded-lg border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive">
+                <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+                <div className="min-w-0">
+                  <p className="font-medium">Failure diagnostic</p>
+                  <p className="mt-0.5 break-words font-mono text-[11px] opacity-90">{detailError}</p>
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Tabs
+                value={detailTab}
+                onChange={setDetailTab}
+                items={[
+                  { value: "logs", label: "Execution logs", count: detail.logs?.length ?? 0 },
+                  { value: "json", label: "Raw JSON" },
+                ]}
+              />
+              <div className="flex flex-wrap items-center gap-1.5">
+                {detail.status === "queued" && (
+                  <Button size="xs" busy={busy === detail.run_id} onClick={() => void approveSingle(detail)}>
+                    Approve run
+                  </Button>
+                )}
+                <a href={`https://github.com/${detail.repo}/pull/${detail.pr_number}`} target="_blank" rel="noreferrer">
+                  <Button size="xs" variant="outline">
+                    GitHub PR <ExternalLink />
+                  </Button>
+                </a>
+                <CopyButton
+                  text={detailTab === "logs" ? (detail.logs ?? []).join("\n") : JSON.stringify(detail, null, 2)}
+                  label={detailTab === "logs" ? "Copy logs" : "Copy JSON"}
+                  size="xs"
+                />
+              </div>
+            </div>
+
+            {detailTab === "logs" ? (
+              detail.logs?.length ? (
+                <div className="max-h-[50vh] overflow-auto rounded-lg border border-border bg-surface-subtle py-2 font-mono text-xs">
+                  {detail.logs.map((line, idx) => {
+                    const isErr = /error|failed|aborting|exception|traceback/i.test(line);
+                    const isWarn = !isErr && /warn|skip|retry|fallback/i.test(line);
+                    return (
+                      <div
+                        key={idx}
+                        className={cn(
+                          "flex gap-3 px-3 py-0.5 leading-relaxed",
+                          isErr && "bg-destructive/10 text-destructive",
+                          isWarn && "bg-warning/10 text-warning",
+                        )}
+                      >
+                        <span className="w-7 shrink-0 text-right text-muted-foreground/55 select-none tabular-nums">{idx + 1}</span>
+                        <span className={cn("min-w-0 break-all", !isErr && !isWarn && "text-foreground/90")}>{line}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className="rounded-lg border border-dashed border-border bg-surface-subtle/50 p-6 text-center text-xs text-muted-foreground">
+                  No execution logs captured for this run yet.
+                </p>
+              )
+            ) : (
+              <pre className="max-h-[50vh] overflow-auto rounded-lg border border-border bg-surface-subtle p-3.5 font-mono text-xs leading-relaxed whitespace-pre-wrap text-foreground/90">
+                {JSON.stringify(detail, null, 2)}
+              </pre>
+            )}
+          </div>
+        )}
       </Dialog>
-    </>
+    </div>
   );
 }

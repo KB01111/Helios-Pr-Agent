@@ -2,7 +2,7 @@ import { exportJWK, generateKeyPair, SignJWT, type CryptoKey } from "jose";
 import { beforeAll, describe, expect, it } from "vitest";
 import { AuthError, frontendApiFromPublishableKey, isAllowed, verifySession, type AuthEnv } from "./auth";
 import { listBackends, pickBackend } from "./backends";
-import { completeManifest } from "./github-app";
+import { autoConfigureGitHubApp, completeManifest } from "./github-app";
 import { isAllowedRoute } from "./routes";
 
 const HOST = "epic-blowfish-2097.clerk.accounts.dev";
@@ -95,8 +95,10 @@ describe("isAllowed", () => {
 describe("isAllowedRoute", () => {
   it.each([
     ["GET", "/agents"],
+    ["GET", "/analytics"],
     ["PUT", "/agents/default-reviewer-a1b2c3"],
     ["GET", "/github-app/repositories"],
+    ["GET", "/repos/octo/api/pulls"],
     ["POST", "/repos/octo/api/pulls/12/review"],
     ["POST", "/repos/octo/api/pulls/12/findings/0123456789abcdef/state"],
     ["PATCH", "/repos/octo/my.repo/memory/mem_123"],
@@ -135,23 +137,83 @@ describe("completeManifest", () => {
   const app = { id: 7, slug: "my-app", name: "My App", html_url: "https://github.com/apps/my-app", pem: "PEM", webhook_secret: "whs" };
   const ok = (b: unknown) => new Response(JSON.stringify(b), { status: 200 });
 
-  it("converts the code and stores the credentials on the backend", async () => {
-    const calls: { url: string; body?: string; auth?: string | null }[] = [];
+  it("converts the code, stores credentials, and ensures a default agent exists", async () => {
+    const calls: { method: string; url: string; body?: string; auth?: string | null }[] = [];
     const f = (async (url: string, init?: RequestInit) => {
-      calls.push({ url, body: init?.body as string, auth: new Headers(init?.headers).get("Authorization") });
-      return ok(url.includes("api.github.com") ? app : {});
+      calls.push({ method: init?.method ?? "GET", url, body: init?.body as string, auth: new Headers(init?.headers).get("Authorization") });
+      if (url.includes("api.github.com")) return ok(app);
+      if (url.endsWith("/agents") && (init?.method ?? "GET") === "GET") return ok([]);
+      if (url.endsWith("/agents") && init?.method === "POST") return ok({ id: "default-1", name: "Default reviewer", target_repos: [] });
+      return ok({});
     }) as unknown as typeof fetch;
     const r = await completeManifest("abc12345", backend, f);
-    expect(r).toMatchObject({ slug: "my-app", install_url: "https://github.com/apps/my-app/installations/new" });
+    expect(r).toMatchObject({ slug: "my-app", install_url: "https://github.com/apps/my-app/installations/new", agent_created: true });
     expect(JSON.stringify(r)).not.toContain("PEM");
     expect(calls[1].url).toBe("https://b.dev/config/settings");
     expect(calls[1].auth).toBe("Bearer tok");
     expect(JSON.parse(calls[1].body!).values).toEqual({ GITHUB_APP_ID: "7", GITHUB_APP_SLUG: "my-app", GITHUB_APP_PRIVATE_KEY: "PEM", GITHUB_APP_WEBHOOK_SECRET: "whs" });
+    expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/agents"))).toBe(true);
   });
 
   it("rejects bad codes and reports a backend that refuses the credentials", async () => {
     await expect(completeManifest("../x", backend)).rejects.toThrow(/invalid manifest code/);
     const f = (async (url: string) => (url.includes("api.github.com") ? ok(app) : new Response("no", { status: 409 }))) as unknown as typeof fetch;
     await expect(completeManifest("abc12345", backend, f)).rejects.toThrow(/refused its credentials/);
+  });
+});
+
+describe("autoConfigureGitHubApp", () => {
+  const backend = { id: "backup", label: "Backup", url: "https://b.dev", token: "tok", ready: true } as const;
+  const ok = (b: unknown) => new Response(JSON.stringify(b), { status: 200 });
+
+  it("auto-fixes placeholder webhook and creates default agent without auto-enabling repos by default", async () => {
+    let fixedHook = false;
+    let updatedRepos: string[] = [];
+    const f = (async (url: string, init?: RequestInit) => {
+      const m = init?.method ?? "GET";
+      if (url.endsWith("/github-app/health")) {
+        return ok({
+          configured: true,
+          ok: fixedHook,
+          slug: "helios-bot",
+          name: "Helios Bot",
+          webhook_url: fixedHook ? "https://b.dev/webhooks/github" : "https://example.com/hook",
+          problems: fixedHook ? [] : ["placeholder webhook"],
+        });
+      }
+      if (url.endsWith("/github-app/webhook") && m === "POST") {
+        fixedHook = true;
+        return ok({ url: "https://b.dev/webhooks/github" });
+      }
+      if (url.endsWith("/github-app/repositories")) {
+        return ok({
+          configured: true,
+          install_url: "https://github.com/apps/helios-bot/installations/new",
+          repositories: [
+            { full_name: "acme/api", archived: false },
+            { full_name: "acme/old", archived: true },
+            { full_name: "acme/web", archived: false },
+          ],
+          problems: [],
+        });
+      }
+      if (url.endsWith("/agents") && m === "GET") return ok([]);
+      if (url.endsWith("/agents") && m === "POST") return ok({ id: "ag-1", name: "Default reviewer", target_repos: [] });
+      if (url.endsWith("/agents/ag-1") && m === "PUT") {
+        updatedRepos = JSON.parse(init?.body as string).target_repos;
+        return ok({ id: "ag-1", name: "Default reviewer", target_repos: updatedRepos });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const res = await autoConfigureGitHubApp(backend, {}, f);
+    expect(res.configured).toBe(true);
+    expect(res.ok).toBe(true);
+    expect(res.webhook_fixed).toBe(true);
+    expect(res.agent_created).toBe(true);
+    expect(res.newly_enabled).toEqual([]);
+    expect(updatedRepos).toEqual([]);
+    expect(res.total_enabled).toBe(0);
+    expect(res.installed_count).toBe(3);
   });
 });
