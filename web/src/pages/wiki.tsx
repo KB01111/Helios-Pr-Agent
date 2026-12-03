@@ -154,10 +154,11 @@ interface AutoMaintenanceSettings {
   ignoredPaths: string;
 }
 
+// Everything is opt-in: a repo gets no automated wiki behaviour until someone turns it on.
 const DEFAULT_MAINTENANCE_SETTINGS: AutoMaintenanceSettings = {
-  autoUpdateOnMerge: true,
-  driftAlerts: true,
-  syncPolicyChanges: true,
+  autoUpdateOnMerge: false,
+  driftAlerts: false,
+  syncPolicyChanges: false,
   cadence: "every_merge",
   ignoredPaths: "dist/**, build/**, **/*.lock, docs/generated/**",
 };
@@ -177,6 +178,32 @@ function saveMaintenanceSettings(repo: string, settings: AutoMaintenanceSettings
     localStorage.setItem(`pr-agent.wiki.settings.${repo}`, JSON.stringify(settings));
   } catch {
     /* ignore storage errors in private browsing */
+  }
+}
+
+/**
+ * The wiki is off for every repository until someone enables it for that repo.
+ * There is no default-on and no global switch; the flag is stored per repo.
+ */
+function wikiEnabledKey(repo: string): string {
+  return `pr-agent.wiki.enabled.${repo}`;
+}
+
+function isWikiEnabled(repo: string): boolean {
+  try {
+    return localStorage.getItem(wikiEnabledKey(repo)) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function setWikiEnabled(repo: string, enabled: boolean): boolean {
+  try {
+    if (enabled) localStorage.setItem(wikiEnabledKey(repo), "1");
+    else localStorage.removeItem(wikiEnabledKey(repo));
+    return true;
+  } catch {
+    return false; // storage blocked: the flag cannot persist, so do not pretend it did
   }
 }
 
@@ -672,6 +699,54 @@ export default function WikiPage() {
 }
 
 function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | null }) {
+  const toast = useToast();
+  const [enabled, setEnabled] = useState(() => isWikiEnabled(repo));
+
+  if (!enabled) {
+    return (
+      <Card>
+        <Empty
+          title={`Repo Wiki is off for ${repo}`}
+          icon={<BookOpen />}
+          action={
+            <Button
+              onClick={() => {
+                if (setWikiEnabled(repo, true)) setEnabled(true);
+                else toast("Could not save this setting: browser storage is blocked");
+              }}
+            >
+              <BookOpen /> Enable Repo Wiki for this repository
+            </Button>
+          }
+        >
+          The wiki is opt-in per repository. Nothing is loaded, indexed, or synced for <code>{repo}</code> until you
+          enable it here.
+        </Empty>
+      </Card>
+    );
+  }
+
+  return (
+    <WikiWorkspaceContent
+      repo={repo}
+      appRepo={appRepo}
+      onDisable={() => {
+        setWikiEnabled(repo, false);
+        setEnabled(false);
+      }}
+    />
+  );
+}
+
+function WikiWorkspaceContent({
+  repo,
+  appRepo,
+  onDisable,
+}: {
+  repo: string;
+  appRepo: AppRepo | null;
+  onDisable: () => void;
+}) {
   const api = useApi();
   const toast = useToast();
   const { busy, run } = useAction();
@@ -1033,6 +1108,9 @@ function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | nul
               <div className="flex flex-wrap items-center gap-1.5">
                 <Button size="xs" variant="outline" onClick={() => setSettingsOpen(true)}>
                   <SlidersHorizontal /> Auto-sync
+                </Button>
+                <Button size="xs" variant="ghost" onClick={onDisable} title="Turn the wiki off for this repository">
+                  Disable wiki
                 </Button>
                 <Button
                   size="xs"

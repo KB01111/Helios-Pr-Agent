@@ -61,6 +61,8 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
 try:
     import chat as chat_mod  # @pr-agent PR thread commands & Q&A
     import datamodel as dm
+    import doctor  # config self-check (Redis, durable worker wiring)
+    import durable  # Pi Durable worker bridge (crash-safe run delivery)
     import events  # GitHub event router (non-review events, activity log)
     import github_app
     import memory as memory_mod  # repo-specific memory & dismissal learning
@@ -70,6 +72,8 @@ try:
 except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo root
     from backend import chat as chat_mod  # type: ignore[no-redef]
     from backend import datamodel as dm  # type: ignore[no-redef]
+    from backend import doctor as doctor  # type: ignore[no-redef]
+    from backend import durable as durable  # type: ignore[no-redef]
     from backend import events as events  # type: ignore[no-redef]
     from backend import github_app as github_app  # type: ignore[no-redef]
     from backend import memory as memory_mod  # type: ignore[no-redef]
@@ -329,6 +333,7 @@ async def _lifespan(application: FastAPI):
     except Exception as exc:
         log.warning("router preload failed: %s", exc)
     await asyncio.to_thread(runtime_settings.refresh, True)
+    await asyncio.to_thread(doctor.log_startup)  # surface silent misconfiguration in the logs at boot
     _reap_stale_queued_runs()
     try:  # restore open-evaluation markers lost to a crash (or predating the index)
         await asyncio.to_thread(store.eval_reindex)
@@ -1169,8 +1174,8 @@ def _dispatch_tracked(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str
             _pending_runs -= 1
 
 
-def enqueue_dispatch(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> None:
-    """Enqueue a run without blocking the request; the backlog is bounded."""
+def _enqueue_local(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> None:
+    """Run in this process's bounded thread pool. Lost on restart (the reaper fails it); see ``durable``."""
     global _pending_runs
     with _pending_lock:
         full = _pending_runs >= _MAX_PENDING_RUNS
@@ -1187,6 +1192,57 @@ def enqueue_dispatch(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str)
             _pending_runs -= 1
         log.error("dispatch run=%s could not be queued: %s", run_id, exc)
         _fail_run(run_id, f"could not be queued: {exc}")
+
+
+def enqueue_dispatch(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> None:
+    """Enqueue a run without blocking the request; the backlog is bounded.
+
+    With a Pi Durable worker configured the run is persisted and handed to it, so it survives restarts. If the
+    worker is unreachable the run falls back to the in-process pool rather than being dropped.
+    """
+    if durable.enabled():
+        if durable.dispatch(agent_cfg, pr, run_id):
+            return
+        log.warning("durable worker unavailable for run=%s; dispatching in-process", run_id)
+    _enqueue_local(agent_cfg, pr, run_id)
+
+
+def _run_with_lease(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> None:
+    with durable.Heartbeat(run_id):
+        _dispatch_tracked(agent_cfg, pr, run_id)
+
+
+def durable_ensure(run_id: str) -> str:
+    """Idempotently make sure ``run_id`` is being executed. Returns the state the durable worker acts on."""
+    global _pending_runs
+    record = store.rget_json(f"run:{run_id}")
+    if not isinstance(record, dict):
+        return "missing"
+    status = record.get("status")
+    if status == "failed":
+        return "failed"
+    if status not in ("queued", "running"):
+        return "done"
+    job = durable.load(run_id)
+    if job is None:
+        return "missing"
+    if not durable.claim(run_id):
+        return "running"  # another live execution holds the lease
+    with _pending_lock:
+        full = _pending_runs >= _MAX_PENDING_RUNS
+        if not full:
+            _pending_runs += 1
+    if full:
+        durable.release(run_id)
+        return "busy"
+    try:
+        _RUN_EXECUTOR.submit(_run_with_lease, *job, run_id)
+    except RuntimeError:
+        with _pending_lock:
+            _pending_runs -= 1
+        durable.release(run_id)
+        return "busy"
+    return "started"
 
 
 def dispatch_run(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> None:
@@ -1294,6 +1350,9 @@ def _reap_stale_queued_runs() -> None:
                 continue
             is_running = rec.get("status") == "running"
             run_cutoff = datetime.now(timezone.utc) - timedelta(seconds=STALE_RUNNING_S) if is_running else cutoff
+            if not is_running and durable.enabled() and durable.has_job(str(rec.get("run_id") or "")):
+                # Owned by the durable worker, which keeps delivering it across restarts and gives up on its own.
+                run_cutoff = datetime.now(timezone.utc) - timedelta(seconds=durable.max_age_seconds() + 3600)
             stamp = rec.get("started_at") if is_running and rec.get("started_at") else rec.get("created_at", "")
             try:
                 created = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
@@ -1325,6 +1384,10 @@ async def _reap_loop() -> None:
     while True:
         await asyncio.sleep(REAP_INTERVAL_S)
         await asyncio.to_thread(_reap_stale_queued_runs)
+        try:  # hand the durable worker any run staged but never accepted (crash between the two steps)
+            await asyncio.to_thread(durable.resubmit_orphans)
+        except Exception as exc:
+            log.warning("durable orphan resubmit failed: %s", exc)
         try:  # cloud fallback: decide deferred PRs the desktop did not pick up in time
             await decision_flow.sweep()
         except Exception as exc:
@@ -1860,6 +1923,7 @@ def config_status(request: Request) -> dict[str, Any]:
         "opencode_go": {
             "configured": _configured(llm_key_for("opencode_go")[0], min_len=8),
         },
+        "doctor": doctor.diagnose(),
         "llm_provider": _get_llm_provider(),
         "model": _get_llm_model(),
         "auth_required": bool(_get_api_token()),
@@ -2467,7 +2531,39 @@ def health() -> dict[str, Any]:
         "store": store.backend_mode(),
         "redis_source": store.redis_source(),
         "model": _get_llm_model(),
+        "durable": {"enabled": durable.enabled()},
     }
+
+
+# ---------------------------------------------------------------------------
+# Internal: Pi Durable worker callbacks (authenticated with PI_DURABLE_TOKEN, never BACKEND_API_TOKEN)
+# ---------------------------------------------------------------------------
+
+
+def _require_durable(request: Request, run_id: str) -> None:
+    if not durable.enabled():
+        raise HTTPException(status_code=503, detail="durable worker is not configured")
+    if not durable.verify_token(request.headers.get("Authorization")):
+        raise HTTPException(status_code=401, detail="invalid or missing durable token")
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", run_id):
+        raise HTTPException(status_code=400, detail="invalid run id")
+
+
+@app.post("/internal/durable/runs/{run_id}/ensure")
+async def durable_ensure_run(run_id: str, request: Request) -> dict[str, str]:
+    _require_durable(request, run_id)
+    return {"state": await asyncio.to_thread(durable_ensure, run_id)}
+
+
+@app.post("/internal/durable/runs/{run_id}/give-up")
+async def durable_give_up(run_id: str, request: Request, body: dict[str, Any] = Body(default_factory=dict)) -> dict[str, bool]:
+    _require_durable(request, run_id)
+    record = await asyncio.to_thread(store.rget_json, f"run:{run_id}")
+    if isinstance(record, dict) and record.get("status") in ("queued", "running"):
+        reason = str(body.get("reason") or "durable worker gave up")[:200]
+        await asyncio.to_thread(_fail_run, run_id, f"durable delivery abandoned: {reason}")
+    await asyncio.to_thread(durable.discard, run_id)
+    return {"ok": True}
 
 
 @app.get("/")
