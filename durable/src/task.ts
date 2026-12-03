@@ -7,7 +7,8 @@ export interface DispatchInput {
   readonly deadline: number;
 }
 
-export type DispatchState = { readonly phase: "ensure"; readonly errors: number };
+/** `giveUp` is set once the job decided to abandon the run; the notification is retried until the backend accepts it. */
+export type DispatchState = { readonly phase: "ensure"; readonly errors: number; readonly giveUp?: string };
 
 export type DispatchResult = { readonly status: "done" | "failed" | "missing" | "gave_up" | "aborted" };
 
@@ -25,6 +26,9 @@ export const DEFAULT_TUNING: DispatchTuning = {
   maxErrors: 12,
   backoffMs: (errors) => Math.min(5_000 * 2 ** (errors - 1), 5 * 60_000),
 };
+
+/** After the deadline, how long to keep retrying a failed give-up notification before the job ends anyway. */
+const GIVE_UP_GRACE_MS = 24 * 60 * 60 * 1000;
 
 export const DISPATCH_TASK_NAME = "pragent.dispatch-run";
 
@@ -45,9 +49,17 @@ export function createDispatchTask(backend: BackendClient, tuning: DispatchTunin
         const done = (result: DispatchResult) =>
           runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result } }), context);
 
-        if (runtime.now() >= deadline) {
-          await backend.giveUp(runId, "durable job exceeded its deadline").catch(() => undefined);
-          return done({ status: "gave_up" });
+        const abandon = task.state.checkpoint.giveUp ?? (runtime.now() >= deadline ? "durable job exceeded its deadline" : undefined);
+        if (abandon !== undefined) {
+          try {
+            await backend.giveUp(runId, abandon);
+            return done({ status: "gave_up" });
+          } catch {
+            // Do not end the task with the run still queued: keep retrying the notification, but not forever.
+            if (runtime.now() >= deadline + GIVE_UP_GRACE_MS) return done({ status: "gave_up" });
+            const next = errors + 1;
+            return runtime.sleepUntil(runtime.now() + tuning.backoffMs(next), { phase: "ensure", errors: next, giveUp: abandon }, context);
+          }
         }
 
         let state;
@@ -56,8 +68,12 @@ export function createDispatchTask(backend: BackendClient, tuning: DispatchTunin
         } catch {
           const next = errors + 1;
           if (next >= tuning.maxErrors) {
-            await backend.giveUp(runId, "backend unreachable from the durable worker").catch(() => undefined);
-            return done({ status: "gave_up" });
+            // Decide to abandon now; the next invocation delivers the notification (and retries it if that fails too).
+            return runtime.sleepUntil(
+              runtime.now() + tuning.backoffMs(next),
+              { phase: "ensure", errors: next, giveUp: "backend unreachable from the durable worker" },
+              context,
+            );
           }
           return runtime.sleepUntil(runtime.now() + tuning.backoffMs(next), { phase: "ensure", errors: next }, context);
         }

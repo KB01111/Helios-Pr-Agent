@@ -1,5 +1,5 @@
 """Pi Durable bridge: staging, the idempotent ensure lease, internal auth, fallback and reaper behaviour."""
-import threading
+import secrets
 import time
 
 import pytest
@@ -12,7 +12,7 @@ import store
 RUN = "run123abc"
 AGENT = {"id": "a1", "name": "a1", "runtime_mode": "review_only"}
 PR = {"repo": "o/r", "pr_number": 7}
-TOKEN = "durable-secret"
+TOKEN = secrets.token_hex(8)
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
 
@@ -193,3 +193,33 @@ def test_reaper_still_fails_a_worker_owned_run_past_the_workers_own_deadline(env
     stage()
     main._reap_stale_queued_runs()
     assert store.rget_json(f"run:{RUN}")["status"] == "failed"  # a dead worker cannot strand a run forever
+
+
+def test_ensure_does_not_rerun_a_run_that_finished_between_the_read_and_the_claim(env, monkeypatch):
+    stage()
+    # The run completes right after ensure's first status read: the stale read still says "running".
+    store.rset_json(f"run:{RUN}", {"run_id": RUN, "status": "running", "logs": []})
+    real_claim = durable.claim
+
+    def claim_after_finish(run_id):
+        store.rset_json(f"run:{run_id}", {"run_id": run_id, "status": "completed", "logs": []})
+        return real_claim(run_id)
+
+    monkeypatch.setattr(durable, "claim", claim_after_finish)
+    assert env["client"].post(f"/internal/durable/runs/{RUN}/ensure", headers=AUTH).json() == {"state": "done"}
+    assert env["started"] == []
+    assert store.rget(f"durablelease:{RUN}") is None  # released, not leaked
+
+
+def test_reaper_spares_a_long_running_run_whose_lease_is_alive(env):
+    from datetime import datetime, timedelta, timezone
+
+    started = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
+    store.rset_json(f"run:{RUN}", {"run_id": RUN, "status": "running", "started_at": started, "logs": []})
+    stage()
+    durable.claim(RUN)  # the executing thread's heartbeat is keeping this alive
+    main._reap_stale_queued_runs()
+    assert store.rget_json(f"run:{RUN}")["status"] == "running"
+    durable.release(RUN)  # the executor died: the lease lapses and the reaper may fail it
+    main._reap_stale_queued_runs()
+    assert store.rget_json(f"run:{RUN}")["status"] == "failed"

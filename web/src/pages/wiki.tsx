@@ -731,8 +731,9 @@ function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | nul
       repo={repo}
       appRepo={appRepo}
       onDisable={() => {
-        setWikiEnabled(repo, false);
-        setEnabled(false);
+        // Only flip the UI once the flag really persisted; otherwise a reload would silently re-enable the wiki.
+        if (setWikiEnabled(repo, false)) setEnabled(false);
+        else toast("Could not save this setting: browser storage is blocked");
       }}
     />
   );

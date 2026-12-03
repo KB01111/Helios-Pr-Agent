@@ -1228,6 +1228,13 @@ def durable_ensure(run_id: str) -> str:
         return "missing"
     if not durable.claim(run_id):
         return "running"  # another live execution holds the lease
+    # The run may have finished (and released its lease) between the status read above and this claim.
+    # Re-read under the lease so a completed review is never submitted a second time.
+    latest = store.rget_json(f"run:{run_id}")
+    latest_status = latest.get("status") if isinstance(latest, dict) else None
+    if latest_status not in ("queued", "running"):
+        durable.release(run_id)
+        return "failed" if latest_status == "failed" else "done"
     with _pending_lock:
         full = _pending_runs >= _MAX_PENDING_RUNS
         if not full:
@@ -1350,9 +1357,12 @@ def _reap_stale_queued_runs() -> None:
                 continue
             is_running = rec.get("status") == "running"
             run_cutoff = datetime.now(timezone.utc) - timedelta(seconds=STALE_RUNNING_S) if is_running else cutoff
-            if not is_running and durable.enabled() and durable.has_job(str(rec.get("run_id") or "")):
+            owned = durable.enabled() and durable.has_job(str(rec.get("run_id") or ""))
+            if owned and not is_running:
                 # Owned by the durable worker, which keeps delivering it across restarts and gives up on its own.
                 run_cutoff = datetime.now(timezone.utc) - timedelta(seconds=durable.max_age_seconds() + 3600)
+            elif owned and durable.lease_alive(str(rec.get("run_id"))):
+                continue  # a long review whose executing thread is still heartbeating is not stale
             stamp = rec.get("started_at") if is_running and rec.get("started_at") else rec.get("created_at", "")
             try:
                 created = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))

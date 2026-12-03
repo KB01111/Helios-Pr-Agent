@@ -10,9 +10,10 @@ import { createApi } from "../src/server.ts";
 
 const tuning = { pollMs: 20, maxErrors: 3, backoffMs: () => 20 };
 
-function fakeBackend(script: (runId: string, call: number) => EnsureState | Error) {
+function fakeBackend(script: (runId: string, call: number) => EnsureState | Error, giveUpFailures = 0) {
   const calls = new Map<string, number>();
   const giveUps: string[] = [];
+  let failuresLeft = giveUpFailures;
   const client: BackendClient = {
     async ensure(runId) {
       const n = (calls.get(runId) ?? 0) + 1;
@@ -22,6 +23,10 @@ function fakeBackend(script: (runId: string, call: number) => EnsureState | Erro
       return out;
     },
     async giveUp(runId) {
+      if (failuresLeft > 0) {
+        failuresLeft -= 1;
+        throw new Error("backend still down");
+      }
       giveUps.push(runId);
     },
     async check() {
@@ -105,6 +110,20 @@ test("gives up and tells the backend after repeated transport errors", async () 
     await until(async () => (await runner.stats()).live === 0);
     assert.deepEqual(backend.giveUps, ["run-down"]);
     assert.equal(backend.calls.get("run-down"), 3);
+  } finally {
+    await runner.close();
+    db.cleanup();
+  }
+});
+
+test("a failed give-up notification is retried until the backend accepts it", async () => {
+  const db = tmpDb();
+  const backend = fakeBackend(() => new Error("connection refused"), 2);
+  const runner = await openRunner({ storage: await openNodeSqliteStorage(db.path), backend: backend.client, tuning });
+  try {
+    await runner.submit("run-retry-giveup");
+    await until(async () => (await runner.stats()).live === 0);
+    assert.deepEqual(backend.giveUps, ["run-retry-giveup"], "the run is eventually failed on the backend, not left queued");
   } finally {
     await runner.close();
     db.cleanup();

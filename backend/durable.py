@@ -160,6 +160,11 @@ def claim(run_id: str) -> bool:
     return bool(store.rset(_lease_key(run_id), INSTANCE_ID, ex=lease_seconds(), nx=True))
 
 
+def lease_alive(run_id: str) -> bool:
+    """True while an executing thread is refreshing the lease (a crashed one lets it expire)."""
+    return bool(store.rget(_lease_key(run_id)))
+
+
 def release(run_id: str) -> None:
     try:
         store.rdelete(_lease_key(run_id))
