@@ -102,7 +102,7 @@ export function buildProviderChain(env: Env, override?: RepoLlmOverride): Provid
       model: orModel,
       reasoningEffort: orEffort,
       // Explicit cap prevents OpenRouter from pre-reserving 131k output tokens and returning HTTP 402
-      maxOutputTokens: 8_192,
+      maxOutputTokens: 4_096,
     });
 
     const freeModel = (override?.freeFallbackModel ?? env.OPENROUTER_FREE_FALLBACK_MODEL ?? "").trim();
@@ -114,7 +114,7 @@ export function buildProviderChain(env: Env, override?: RepoLlmOverride): Provid
         apiKey: openRouterKey,
         model: freeModel,
         reasoningEffort: orEffort,
-        maxOutputTokens: 8_192,
+        maxOutputTokens: 4_096,
       });
     }
   }
@@ -192,7 +192,6 @@ export class FallbackLlmClient implements Pick<LLMClient, "chatCompletion" | "ch
     let lastError: unknown;
     for (let idx = this.activeIndex; idx < this.clients.length; idx++) {
       this.activeIndex = idx;
-      let effortDowngrades = 0;
       for (;;) {
         try {
           return await op(this.clients[idx]);
@@ -200,17 +199,14 @@ export class FallbackLlmClient implements Pick<LLMClient, "chatCompletion" | "ch
           lastError = err;
           // Reasoning can fill the whole output budget and leave no room for the answer. Retry
           // the same provider at a lower effort before spending the next provider in the chain;
-          // this is the common failure for high-effort DeepSeek reviews.
-          if (
-            err instanceof CompletionLengthError &&
-            err.reasoningExhausted &&
-            effortDowngrades < 2
-          ) {
+          // this is the common failure for high-effort DeepSeek reviews. A streaming router can
+          // omit usage even when it truncates, so every length error gets the same bounded
+          // downgrade attempt (the client returns undefined once it reaches its lowest effort).
+          if (err instanceof CompletionLengthError) {
             const nextEffort = this.clients[idx].downgradeReasoningEffort?.();
             if (nextEffort) {
-              effortDowngrades += 1;
               core.warning(
-                `LLM output truncated by reasoning on ${this.chain[idx].label} (${this.chain[idx].model}); ` +
+                `LLM output truncated on ${this.chain[idx].label} (${this.chain[idx].model}); ` +
                   `retrying at reasoning effort=${nextEffort}.`,
               );
               continue;
