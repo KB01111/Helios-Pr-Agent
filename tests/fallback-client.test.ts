@@ -6,6 +6,7 @@ import {
   resolveOpenRouterBaseUrl,
   shouldFailoverError,
 } from "../src/llm/fallback-client";
+import { CompletionLengthError, LLMClient } from "../src/robin/llm-client";
 import { detectLlmProvider, isOpenCodeGoEndpoint } from "../src/robin/llm-provider";
 
 function baseEnv(overrides: Partial<Env> = {}): Env {
@@ -56,9 +57,9 @@ describe("FallbackLlmClient", () => {
   it("builds OpenCode Go (deepseek-v4.1-flash high) -> OpenRouter (deepseek-v4.1-flash-1017 low) -> free chain", () => {
     const chain = buildProviderChain(baseEnv());
     expect(chain.map((c) => [c.slot, c.model, c.reasoningEffort, c.maxOutputTokens])).toEqual([
-      ["opencode-go", "deepseek-v4.1-flash", "high", undefined],
-      ["openrouter", "deepseek/deepseek-v4.1-flash-1017", "low", 4096],
-      ["openrouter-free", "openrouter/free", "low", 4096],
+      ["opencode-go", "deepseek-v4.1-flash", "high", 8192],
+      ["openrouter", "deepseek/deepseek-v4.1-flash-1017", "low", 8192],
+      ["openrouter-free", "openrouter/free", "low", 8192],
     ]);
   });
 
@@ -91,8 +92,85 @@ describe("FallbackLlmClient", () => {
     expect(freeChat).not.toHaveBeenCalled();
   });
 
+  it("retries the same provider at lower reasoning before failing over", async () => {
+    const chain = buildProviderChain(baseEnv());
+    const truncated = new CompletionLengthError({ completion_tokens: 8192, reasoning_tokens: 8192 });
+    const primaryChat = vi
+      .fn()
+      .mockRejectedValueOnce(truncated)
+      .mockResolvedValueOnce({ content: '{"summary":"ok"}' });
+    const fallbackChat = vi.fn();
+    const freeChat = vi.fn();
+    const downgradeReasoningEffort = vi.fn(() => "low");
+
+    const factory = vi.fn((cfg) => ({
+      chatCompletion:
+        cfg.slot === "opencode-go" ? primaryChat : cfg.slot === "openrouter" ? fallbackChat : freeChat,
+      chatWithTools:
+        cfg.slot === "opencode-go" ? primaryChat : cfg.slot === "openrouter" ? fallbackChat : freeChat,
+      ...(cfg.slot === "opencode-go" ? { downgradeReasoningEffort } : {}),
+    }));
+
+    const client = new FallbackLlmClient(chain, factory);
+    const result = await client.chatCompletion("sys", "user", true);
+
+    expect(result.content).toBe('{"summary":"ok"}');
+    expect(primaryChat).toHaveBeenCalledTimes(2);
+    expect(downgradeReasoningEffort).toHaveBeenCalledOnce();
+    expect(fallbackChat).not.toHaveBeenCalled();
+    expect(client.failovers).toHaveLength(0);
+    expect(client.activeState.slot).toBe("opencode-go");
+  });
+
+  it("fails over when the provider cannot lower reasoning any further", async () => {
+    const chain = buildProviderChain(baseEnv());
+    const truncated = new CompletionLengthError({ completion_tokens: 8192, reasoning_tokens: 8192 });
+    const primaryChat = vi.fn().mockRejectedValue(truncated);
+    const fallbackChat = vi.fn().mockResolvedValue({ content: '{"summary":"ok"}' });
+    const downgradeReasoningEffort = vi.fn(() => undefined);
+
+    const factory = vi.fn((cfg) => ({
+      chatCompletion:
+        cfg.slot === "opencode-go" ? primaryChat : cfg.slot === "openrouter" ? fallbackChat : vi.fn(),
+      chatWithTools:
+        cfg.slot === "opencode-go" ? primaryChat : cfg.slot === "openrouter" ? fallbackChat : vi.fn(),
+      ...(cfg.slot === "opencode-go" ? { downgradeReasoningEffort } : {}),
+    }));
+
+    const client = new FallbackLlmClient(chain, factory);
+    await expect(client.chatCompletion("sys", "user", true)).resolves.toEqual({ content: '{"summary":"ok"}' });
+    expect(client.activeState.slot).toBe("openrouter");
+    expect(client.failovers).toHaveLength(1);
+  });
+
   it("does NOT fail over on context-length errors (lets Robin compact context instead)", () => {
     expect(shouldFailoverError(new Error("maximum context length exceeded"))).toBe(false);
     expect(shouldFailoverError(new Error("HTTP 502 Bad Gateway"))).toBe(true);
+  });
+});
+
+describe("reasoning-exhausted truncation", () => {
+  it("flags only completions whose reasoning consumed the whole output budget", () => {
+    expect(new CompletionLengthError({ completion_tokens: 100, reasoning_tokens: 100 }).reasoningExhausted).toBe(true);
+    expect(new CompletionLengthError({ completion_tokens: 100, reasoning_tokens: 101 }).reasoningExhausted).toBe(true);
+    expect(new CompletionLengthError({ completion_tokens: 100, reasoning_tokens: 40 }).reasoningExhausted).toBe(false);
+    expect(new CompletionLengthError({ completion_tokens: 100 }).reasoningExhausted).toBe(false);
+    expect(new CompletionLengthError().reasoningExhausted).toBe(false);
+  });
+
+  it("steps OpenCode Go effort from high to low, then stops", () => {
+    const client = new LLMClient(
+      "https://opencode.ai/inference/go/openai/v1",
+      "test-key",
+      "deepseek-v4.1-flash",
+      8192,
+      150_000,
+      2,
+      0.1,
+      undefined,
+      "high",
+    );
+    expect(client.downgradeReasoningEffort()).toBe("low");
+    expect(client.downgradeReasoningEffort()).toBeUndefined();
   });
 });
