@@ -19,6 +19,7 @@ import contextlib
 import difflib
 import logging
 import os
+import re
 import uuid
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -157,16 +158,29 @@ def apply_text_edits(content: str, edits: list[dict[str, Any]]) -> tuple[str, in
     return updated, applied
 
 
+def _norm_code_span(text: str) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
 def _unified_diff(path: str, old: str, new: str) -> str:
-    return "".join(
-        difflib.unified_diff(
-            old.splitlines(keepends=True),
-            new.splitlines(keepends=True),
-            fromfile=f"a/{path}",
-            tofile=f"b/{path}",
-            n=3,
-        )
+    records = difflib.unified_diff(
+        old.splitlines(keepends=True),
+        new.splitlines(keepends=True),
+        fromfile=f"a/{path}",
+        tofile=f"b/{path}",
+        n=3,
     )
+    out: list[str] = []
+    for record in records:
+        if record.endswith("\n"):
+            out.append(record)
+            continue
+        # A record without a line terminator would otherwise concatenate with
+        # the next record. Terminate it and mark the missing final newline so
+        # the preview remains a valid patch.
+        out.append(record + "\n")
+        out.append("\\ No newline at end of file\n")
+    return "".join(out)
 
 
 # ---------------------------------------------------------------------------
@@ -324,32 +338,35 @@ async def _generate_llm_edits(
     ]
 
     client_cm = contextlib.nullcontext(client) if client is not None else httpx.AsyncClient(timeout=90.0)
-    async with client_cm as http:
-        payload: dict[str, Any] = {
-            "model": send_model,
-            "messages": messages,
-            "response_format": {"type": "json_object"},
-        }
-        resp = await http.post(llm_url, headers=req_headers, json=payload)
-        if resp.status_code in (400, 422):
-            payload.pop("response_format", None)
+    try:
+        async with client_cm as http:
+            payload: dict[str, Any] = {
+                "model": send_model,
+                "messages": messages,
+                "response_format": {"type": "json_object"},
+            }
             resp = await http.post(llm_url, headers=req_headers, json=payload)
-        raw = _extract_choice_content(resp.json()) if resp.status_code == 200 else ""
-        if (
-            llm_provider == "openrouter"
-            and send_model != OPENROUTER_FALLBACK_MODEL
-            and (resp.status_code in _OPENROUTER_RETRY_STATUSES or (resp.status_code == 200 and not raw))
-        ):
-            resp = await http.post(
-                llm_url,
-                headers=req_headers,
-                json={"model": OPENROUTER_FALLBACK_MODEL, "messages": messages},
-            )
-            if resp.status_code == 200:
-                raw = _extract_choice_content(resp.json())
+            if resp.status_code in (400, 422):
+                payload.pop("response_format", None)
+                resp = await http.post(llm_url, headers=req_headers, json=payload)
+            raw = _extract_choice_content(resp.json()) if resp.status_code == 200 else ""
+            if (
+                llm_provider == "openrouter"
+                and send_model != OPENROUTER_FALLBACK_MODEL
+                and (resp.status_code in _OPENROUTER_RETRY_STATUSES or (resp.status_code == 200 and not raw))
+            ):
+                resp = await http.post(
+                    llm_url,
+                    headers=req_headers,
+                    json={"model": OPENROUTER_FALLBACK_MODEL, "messages": messages},
+                )
+                if resp.status_code == 200:
+                    raw = _extract_choice_content(resp.json())
 
-        if resp.status_code != 200 or not raw:
-            return [], f"LLM fix generation failed (HTTP {resp.status_code})"
+            if resp.status_code != 200 or not raw:
+                return [], f"LLM fix generation failed (HTTP {resp.status_code})"
+    except Exception as exc:
+        return [], f"LLM fix generation failed ({type(exc).__name__})"
 
     parsed = extract_json(raw)
     if not isinstance(parsed, dict):
@@ -364,27 +381,87 @@ async def _generate_llm_edits(
 # ---------------------------------------------------------------------------
 
 
+def _decode_repo_file(raw: bytes) -> tuple[str | None, str | None]:
+    if len(raw) > _MAX_FILE_BYTES:
+        return None, "file too large"
+    try:
+        return raw.decode("utf-8"), None
+    except UnicodeDecodeError:
+        return None, "file is not valid UTF-8"
+
+
+async def _load_tree_index(
+    http: httpx.AsyncClient,
+    repo: str,
+    commit_sha: str,
+    headers: dict[str, str],
+) -> dict[str, dict[str, Any]]:
+    """Return ``path -> tree entry`` for the reviewed commit, or ``{}`` if
+    unavailable. Used to reject symlinks/submodules before generating edits."""
+    try:
+        c_resp = await http.get(f"{GITHUB_API}/repos/{repo}/git/commits/{commit_sha}", headers=headers)
+        if c_resp.status_code != 200:
+            return {}
+        c_data = c_resp.json() if isinstance(c_resp.json(), dict) else {}
+        tree_sha = str((c_data.get("tree") or {}).get("sha") or "")
+        if not tree_sha:
+            return {}
+        t_resp = await http.get(
+            f"{GITHUB_API}/repos/{repo}/git/trees/{tree_sha}",
+            params={"recursive": "1"},
+            headers=headers,
+        )
+        if t_resp.status_code != 200:
+            return {}
+        t_data = t_resp.json() if isinstance(t_resp.json(), dict) else {}
+        return {
+            str(item["path"]): item
+            for item in (t_data.get("tree") or [])
+            if isinstance(item, dict) and item.get("path")
+        }
+    except Exception:
+        return {}
+
+
+async def _fetch_blob_text(
+    http: httpx.AsyncClient,
+    repo: str,
+    blob_sha: str,
+    headers: dict[str, str],
+) -> tuple[str | None, str | None]:
+    if not blob_sha:
+        return None, "missing blob sha"
+    resp = await http.get(f"{GITHUB_API}/repos/{repo}/git/blobs/{blob_sha}", headers=headers)
+    if resp.status_code != 200:
+        return None, f"HTTP {resp.status_code}"
+    data = resp.json() if isinstance(resp.json(), dict) else {}
+    if data.get("encoding") != "base64":
+        return None, "not base64"
+    raw = base64.b64decode(str(data.get("content") or ""), validate=False)
+    return _decode_repo_file(raw)
+
+
 async def _fetch_file_at_ref(
     http: httpx.AsyncClient,
     repo: str,
     path: str,
     ref: str,
     headers: dict[str, str],
-) -> str | None:
+) -> tuple[str | None, str | None]:
     resp = await http.get(
         f"{GITHUB_API}/repos/{repo}/contents/{path}",
         params={"ref": ref},
         headers=headers,
     )
     if resp.status_code != 200:
-        return None
-    data = resp.json()
-    if not isinstance(data, dict) or data.get("encoding") != "base64":
-        return None
+        return None, f"HTTP {resp.status_code}"
+    data = resp.json() if isinstance(resp.json(), dict) else {}
+    if data.get("type") not in (None, "file"):
+        return None, "not a regular file"
+    if data.get("encoding") != "base64":
+        return None, "not base64"
     raw = base64.b64decode(str(data.get("content") or ""), validate=False)
-    if len(raw) > _MAX_FILE_BYTES:
-        return None
-    return raw.decode("utf-8", errors="replace")
+    return _decode_repo_file(raw)
 
 
 async def _create_atomic_commit(
@@ -521,10 +598,35 @@ async def run_pr_fix(
 
     selected: list[tuple[str, dict[str, Any]]] = []
     if fp_set:
-        for fp, item in open_findings:
-            fp_l = fp.lower()
-            if fp_l in fp_set or any(fp_l.startswith(tok) for tok in fp_set):
-                selected.append((fp, item))
+        selected_by_fp: dict[str, tuple[str, dict[str, Any]]] = {}
+        ambiguous_prefixes: list[tuple[str, int]] = []
+        for token in sorted(fp_set):
+            exact = [(fp, item) for fp, item in open_findings if fp.lower() == token]
+            if exact:
+                for fp, item in exact:
+                    selected_by_fp[fp.lower()] = (fp, item)
+                continue
+            prefixed = [(fp, item) for fp, item in open_findings if fp.lower().startswith(token)]
+            if len(prefixed) == 1:
+                fp, item = prefixed[0]
+                selected_by_fp[fp.lower()] = (fp, item)
+            elif len(prefixed) > 1:
+                ambiguous_prefixes.append((token, len(prefixed)))
+        if ambiguous_prefixes:
+            detail = "; ".join(f"`{tok}` matches {count}" for tok, count in ambiguous_prefixes)
+            run = dm.FixRun(
+                id=run_id,
+                repo=repo,
+                pr_number=pr_num,
+                mode=mode,
+                status="failed",
+                target=scope,
+                error=f"Ambiguous fingerprint prefix: {detail}. Use a longer prefix or the exact fingerprint.",
+                author=author,
+                created_at=now_iso,
+            )
+            return _save_fix_run(run)
+        selected = list(selected_by_fp.values())
     elif scope == "all-critical":
         selected = [(fp, item) for fp, item in open_findings if item.get("severity") == "critical"]
     elif scope == "all-major":
@@ -630,11 +732,24 @@ async def run_pr_fix(
         summaries: list[str] = []
         fixed_fps: list[str] = []
         errors: list[str] = []
+        tree_index = await _load_tree_index(http, repo, head_sha, headers)
 
         for file_path, file_findings in list(by_file.items())[:_MAX_FILES_PER_FIX]:
-            original = await _fetch_file_at_ref(http, repo, file_path, head_sha, headers)
+            entry = tree_index.get(file_path)
+            if entry is not None:
+                if entry.get("type") != "blob" or entry.get("mode") not in ("100644", "100755"):
+                    errors.append(f"Skipped {file_path}: not a regular file")
+                    continue
+                original, fetch_error = await _fetch_blob_text(
+                    http, repo, str(entry.get("sha") or ""), headers
+                )
+            else:
+                original, fetch_error = await _fetch_file_at_ref(
+                    http, repo, file_path, head_sha, headers
+                )
             if original is None:
-                errors.append(f"Could not fetch {file_path} at {head_sha[:8]}")
+                detail = f": {fetch_error}" if fetch_error else ""
+                errors.append(f"Could not fetch {file_path} at {head_sha[:8]}{detail}")
                 continue
 
             current_content = original
@@ -651,7 +766,17 @@ async def run_pr_fix(
                 sugg = fitem.get("suggestion_patch")
                 s_line = int(fitem.get("start_line") or 0)
                 e_line = int(fitem.get("end_line") or s_line)
-                if sugg and s_line >= 1 and not instruction.strip():
+                if sugg and s_line >= 1 and not instruction.strip() and fitem.get("side") != "LEFT":
+                    reviewed_span = str(fitem.get("code_span") or "")
+                    if reviewed_span:
+                        current_span = "\n".join(current_content.splitlines()[s_line - 1:e_line])
+                        if _norm_code_span(current_span) != _norm_code_span(reviewed_span):
+                            errors.append(
+                                f"Skipped stale suggestion for `{fitem.get('title', fp[:8])}` in `{file_path}`; "
+                                "reviewed lines changed, regenerating against current code"
+                            )
+                            needs_llm.append((fp, fitem))
+                            continue
                     patched = apply_line_suggestion(current_content, s_line, e_line, str(sugg))
                     if patched is not None:
                         current_content = patched
@@ -734,6 +859,8 @@ async def run_pr_fix(
             f"fix(pr-agent): {summary_text[:72]}\n\n"
             f"Automated AI coding agent fix for PR #{pr_num} (run {run_id})."
         )
+        stacked_branch_to_cleanup: str | None = None
+        pr_open_confirmed_rejected = False
         try:
             new_commit_sha = await _create_atomic_commit(
                 http, repo, head_sha, updated_files, commit_msg, headers
@@ -756,6 +883,7 @@ async def run_pr_fix(
                 created_branch = head_ref
             elif mode == "stacked":
                 created_branch = f"pr-agent/fix-pr-{pr_num}-{uuid.uuid4().hex[:6]}"
+                stacked_branch_to_cleanup = created_branch
                 ref_resp = await http.post(
                     f"{GITHUB_API}/repos/{repo}/git/refs",
                     headers=headers,
@@ -783,11 +911,27 @@ async def run_pr_fix(
                     },
                 )
                 if open_resp.status_code not in (200, 201):
+                    pr_open_confirmed_rejected = True
                     raise ValueError(f"Branch created, but opening stacked PR failed (HTTP {open_resp.status_code})")
                 opened = open_resp.json() if isinstance(open_resp.json(), dict) else {}
                 created_pr_url = str(opened.get("html_url") or "") or None
                 created_pr_number = int(opened["number"]) if opened.get("number") else None
         except Exception as exc:
+            # A confirmed PR-opening rejection leaves an orphan branch behind.
+            # Clean it up; on a transport timeout leave it because GitHub may
+            # have created the PR before the response was lost.
+            if pr_open_confirmed_rejected and stacked_branch_to_cleanup:
+                try:
+                    await http.delete(
+                        f"{GITHUB_API}/repos/{repo}/git/refs/heads/{stacked_branch_to_cleanup}",
+                        headers=headers,
+                    )
+                except Exception as cleanup_exc:
+                    log.warning(
+                        "autofix: could not delete orphan stacked branch %s (%s)",
+                        stacked_branch_to_cleanup,
+                        type(cleanup_exc).__name__,
+                    )
             run = dm.FixRun(
                 id=run_id,
                 repo=repo,

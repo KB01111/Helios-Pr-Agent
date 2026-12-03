@@ -1,6 +1,7 @@
 """Tests for Repo Memory improvements, opt-in Repo Wiki indexing, and AI Coding Agent Fixes."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import sys
@@ -16,6 +17,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 import autofix  # noqa: E402
+import autofix.service as autofix_service  # noqa: E402
 import chat  # noqa: E402
 import datamodel as dm  # noqa: E402
 import main as backend_main  # noqa: E402
@@ -286,6 +288,41 @@ def test_apply_line_suggestion_and_text_edits():
     unchanged, cnt = autofix.apply_text_edits(dup, [{"old_text": "x = 1", "new_text": "x = 2"}])
     assert cnt == 0
     assert unchanged == dup
+
+
+def test_unified_diff_marks_missing_final_newline():
+    diff = autofix_service._unified_diff("app.py", "before", "after")
+    assert "-before\n" in diff
+    assert "+after\n" in diff
+    assert "\\ No newline at end of file" in diff
+    assert "-before+after" not in diff
+
+
+def test_autofix_rejects_ambiguous_fingerprint_prefix():
+    repo = "acme/app"
+    pr_num = 43
+    fp1 = "a" * 32
+    fp2 = "a" * 31 + "b"
+    for fp in (fp1, fp2):
+        store.rset_json(
+            dm.finding_key(repo, pr_num, fp),
+            {
+                "fingerprint": fp,
+                "file": "app.py",
+                "start_line": 1,
+                "end_line": 1,
+                "severity": "critical",
+                "category": "bug",
+                "title": "Issue",
+                "state": "open",
+            },
+        )
+    res = asyncio.run(
+        autofix.run_pr_fix(repo, pr_num, fingerprints=["a" * 12], mode="preview", token="ghs_test")
+    )
+    assert res["status"] == "failed"
+    assert "Ambiguous fingerprint prefix" in (res.get("error") or "")
+    assert not res.get("files_changed")
 
 
 @pytest.mark.anyio

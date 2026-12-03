@@ -1,7 +1,7 @@
 // Design system UI primitives styled with Tailwind v4 semantic tokens.
 import { clsx, type ClassValue } from "clsx";
 import { Check, CheckCircle, CircleNotch, Copy, Sparkle, WarningCircle, X } from "@phosphor-icons/react";
-import { createContext, useCallback, useContext, useEffect, useState, type ComponentProps, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { twMerge } from "tailwind-merge";
 
 export const cn = (...c: ClassValue[]) => twMerge(clsx(c));
@@ -734,12 +734,55 @@ export function Dialog({
   children: ReactNode;
   wide?: boolean;
 }) {
+  const panelRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const panel = panelRef.current;
+    const focusable = () =>
+      panel
+        ? Array.from(
+            panel.querySelectorAll<HTMLElement>(
+              'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+            ),
+          )
+        : [];
+    (focusable()[0] ?? panel)?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        onCloseRef.current();
+        return;
+      }
+      if (e.key !== "Tab" || !panel) return;
+      const items = focusable();
+      if (!items.length) {
+        e.preventDefault();
+        panel.focus();
+        return;
+      }
+      if (!panel.contains(document.activeElement)) {
+        e.preventDefault();
+        items[0].focus();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      previous?.focus();
+    };
+  }, [open]);
   if (!open) return null;
   return (
     <div
@@ -747,11 +790,13 @@ export function Dialog({
       onMouseDown={(e) => e.target === e.currentTarget && onClose()}
     >
       <div
+        ref={panelRef}
         role="dialog"
         aria-modal="true"
         aria-label={title}
+        tabIndex={-1}
         className={cn(
-          "animate-dialog-in surface-elevated-shadow w-full rounded-xl border border-border bg-popover text-popover-foreground",
+          "animate-dialog-in surface-elevated-shadow w-full rounded-xl border border-border bg-popover text-popover-foreground outline-none",
           wide ? "max-w-3xl" : "max-w-lg",
         )}
       >

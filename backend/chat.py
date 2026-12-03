@@ -290,15 +290,8 @@ def _resolve_finding_target(
 
     supplied_ids = {int(t) for t in (in_reply_to, comment_id) if t and int(t) > 0}
 
-    # 1. Exact match by thread root (`in_reply_to`) or comment_id.
-    for target_id in (in_reply_to, comment_id):
-        if target_id and int(target_id) > 0:
-            tid = int(target_id)
-            for fp, item in findings:
-                if tid in _finding_comment_ids(item):
-                    return (fp, item), []
-
-    # 2. Match by explicit fingerprint or unique hex prefix in query (takes precedence over file fallback).
+    # 1. An explicit fingerprint in the command wins over the thread the reply
+    # is attached to; a user can reply on finding A and still target B.
     clean_query = str(query or "").strip().lower()
     if clean_query:
         prefix_tokens = _FP_PREFIX_TOKEN_RE.findall(clean_query)
@@ -313,6 +306,14 @@ def _resolve_finding_target(
             return None, list(matched_by_fp.values())
         if _contains_fingerprint_token(clean_query):
             return None, []
+
+    # 2. Fall back to the exact thread root (`in_reply_to`) or comment_id.
+    for target_id in (in_reply_to, comment_id):
+        if target_id and int(target_id) > 0:
+            tid = int(target_id)
+            for fp, item in findings:
+                if tid in _finding_comment_ids(item):
+                    return (fp, item), []
 
     # 3. Match by normalized file path (only when unambiguous — never guess by severity alone).
     norm_path = _norm_rel_path(path)
@@ -1022,6 +1023,14 @@ async def handle_pr_mention(
         if autofix_mode == "off":
             effective_mode = "preview"
 
+        permission_downgraded = False
+        if effective_mode in ("push", "stacked"):
+            # Association alone does not prove repository write access; a
+            # read-only collaborator must not be able to modify the PR branch.
+            if not await events._actor_has_write_permission(repo, clean_author):
+                effective_mode = "preview"
+                permission_downgraded = True
+
         target_fps: list[str] | None = None
         fix_scope = "single"
         fix_instruction = ""
@@ -1044,9 +1053,24 @@ async def handle_pr_mention(
             if matched is not None:
                 target_fps = [matched[0]]
                 fix_scope = "single"
-                # If the user gave extra instructions beyond a fingerprint, forward them
-                if raw_arg and not _contains_fingerprint_token(raw_arg):
-                    fix_instruction = raw_arg
+                # If the user gave guidance after the fingerprint, forward only
+                # the remaining text; a fingerprint alone keeps instruction empty
+                # so the finding's direct suggestion still applies.
+                remainder = raw_arg
+                if remainder:
+                    for tok in _FP_PREFIX_TOKEN_RE.findall(remainder):
+                        if matched[0].lower().startswith(tok.lower()):
+                            remainder = re.sub(
+                                rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])",
+                                " ",
+                                remainder,
+                                count=1,
+                                flags=re.IGNORECASE,
+                            )
+                            break
+                    remainder = re.sub(r"\s+", " ", remainder).strip(" \t,;:-")
+                    if remainder:
+                        fix_instruction = remainder
             elif ambiguous:
                 result["fix"] = {"status": "ambiguous"}
                 opts = "\n".join(
@@ -1058,8 +1082,17 @@ async def handle_pr_mention(
                     "pass its fingerprint, or run `@pr-agent fix all-critical`:\n\n" + opts
                 )
             elif raw_arg:
-                fix_scope = "instruction"
-                fix_instruction = raw_arg
+                if _contains_fingerprint_token(raw_arg):
+                    # A mistyped/stale explicit fingerprint must not silently
+                    # become free-form guidance that edits other files.
+                    result["fix"] = {"status": "no_match"}
+                    reply_text = (
+                        "No open finding matched that fingerprint. "
+                        "Reply directly on the finding's thread or pass its current fingerprint."
+                    )
+                else:
+                    fix_scope = "instruction"
+                    fix_instruction = raw_arg
             else:
                 fix_scope = "all-critical"
 
@@ -1094,7 +1127,10 @@ async def handle_pr_mention(
             elif f_status == "preview":
                 diff_preview = str(fix_run.get("diff") or "").strip()[:3500]
                 mode_note = (
-                    "*(Agent autofix mode is set to `suggest`/`off` — showing diff preview only. "
+                    "*(You do not have write/maintain/admin permission on this repository, so this "
+                    "fix is shown as a preview only.)*"
+                    if permission_downgraded
+                    else "*(Agent autofix mode is set to `suggest`/`off` — showing diff preview only. "
                     "Switch the agent to `stacked` or `push` in the dashboard to commit automatically.)*"
                 )
                 reply_text = (

@@ -15,7 +15,7 @@ import {
   Wrench,
   X,
 } from "@phosphor-icons/react";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { PageTitle } from "@/components/page";
 import { ReviewPrDialog } from "@/components/review-pr-dialog";
 import {
@@ -40,6 +40,7 @@ import {
   cn,
   relTime,
   useAction,
+  useToast,
 } from "@/components/ui";
 import { useApi, useQuery, type Band, type Finding, type FixRun, type InboxPR } from "@/lib/api";
 import { useSearchParam } from "@/lib/router";
@@ -390,6 +391,9 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
     scope: "single" | "all-critical" | "all-major" | "all";
     finding?: Finding;
   } | null>(null);
+  // Kept at the PR level so closing/reopening the dialog cannot start a second
+  // fix while the first request is still in flight.
+  const [fixPending, setFixPending] = useState(false);
 
   const setState = async (f: Finding, state: "dismissed" | "resolved" | "open", reason?: string) => {
     const ok = await run(
@@ -794,10 +798,17 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
           prNumber={pr.pr_number}
           scope={fixTarget.scope}
           finding={fixTarget.finding}
+          pending={fixPending}
+          onPendingChange={setFixPending}
           onClose={() => setFixTarget(null)}
-          onApplied={async () => {
-            await Promise.all([q.reload(), fixesQ.reload()]);
-            onChanged();
+          onResult={async (out) => {
+            // Every run is persisted (including previews/failures), so always
+            // refresh history; only delivered fixes change readiness/inbox.
+            await fixesQ.reload();
+            if (out.status === "completed") {
+              await q.reload();
+              onChanged();
+            }
           }}
         />
       )}
@@ -810,42 +821,62 @@ function AiFixDialog({
   prNumber,
   scope,
   finding,
+  pending,
+  onPendingChange,
   onClose,
-  onApplied,
+  onResult,
 }: {
   repo: string;
   prNumber: number;
   scope: "single" | "all-critical" | "all-major" | "all";
   finding?: Finding;
+  pending: boolean;
+  onPendingChange: (pending: boolean) => void;
   onClose: () => void;
-  onApplied: () => Promise<void>;
+  onResult: (out: FixRun) => Promise<void>;
 }) {
   const api = useApi();
+  const toast = useToast();
   const { busy, run } = useAction();
   const [instruction, setInstruction] = useState("");
   const [result, setResult] = useState<FixRun | null>(null);
+  const inFlightRef = useRef(false);
 
   const execute = async (mode: "preview" | "stacked" | "push") => {
-    const out = await run(
-      `fix:${mode}`,
-      () =>
-        api.runPullFix(repo, prNumber, {
-          fingerprints: finding ? [finding.fingerprint] : undefined,
-          scope,
-          instruction: instruction.trim() || undefined,
-          mode,
-        }),
-      mode === "preview"
-        ? "Generated AI fix preview"
-        : mode === "stacked"
-          ? "Opened stacked AI fix PR"
-          : "Pushed AI fix commit to PR branch",
-    );
-    if (out) {
+    if (pending || inFlightRef.current) return;
+    inFlightRef.current = true;
+    onPendingChange(true);
+    try {
+      const out = await run(
+        `fix:${mode}`,
+        () =>
+          api.runPullFix(repo, prNumber, {
+            fingerprints: finding ? [finding.fingerprint] : undefined,
+            scope,
+            instruction: instruction.trim() || undefined,
+            mode,
+          }),
+      );
+      if (!out) return;
       setResult(out);
-      if (out.status === "completed") {
-        await onApplied();
+      const succeeded = mode === "preview" ? out.status === "preview" : out.status === "completed";
+      if (succeeded) {
+        toast(
+          mode === "preview"
+            ? "Generated AI fix preview"
+            : mode === "stacked"
+              ? "Opened stacked AI fix PR"
+              : "Pushed AI fix commit to PR branch",
+        );
+      } else if (out.status === "failed") {
+        toast(out.error || "AI fix failed", "error");
       }
+      // Persist history for every saved run, then refresh readiness only for a
+      // delivered fix.
+      await onResult(out);
+    } finally {
+      inFlightRef.current = false;
+      onPendingChange(false);
     }
   };
 
@@ -877,13 +908,13 @@ function AiFixDialog({
         </Field>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" busy={busy === "fix:preview"} disabled={busy !== null} onClick={() => void execute("preview")}>
+          <Button variant="outline" busy={busy === "fix:preview"} disabled={busy !== null || pending} onClick={() => void execute("preview")}>
             <FileCode /> Preview diff
           </Button>
-          <Button variant="primary" busy={busy === "fix:stacked"} disabled={busy !== null} onClick={() => void execute("stacked")}>
+          <Button variant="primary" busy={busy === "fix:stacked"} disabled={busy !== null || pending} onClick={() => void execute("stacked")}>
             <Wrench /> Open stacked fix PR
           </Button>
-          <Button variant="subtle" busy={busy === "fix:push"} disabled={busy !== null} onClick={() => void execute("push")}>
+          <Button variant="subtle" busy={busy === "fix:push"} disabled={busy !== null || pending} onClick={() => void execute("push")}>
             <Sparkle /> Push commit to PR branch
           </Button>
         </div>
