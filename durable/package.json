@@ -6,7 +6,7 @@
   "type": "module",
   "engines": { "node": ">=22.19.0" },
   "scripts": {
-    "start": "node src/main.ts",
+    "start": "node --env-file-if-exists=.env src/main.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "node --test test/durable.test.ts"
   },

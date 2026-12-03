@@ -6,7 +6,8 @@ restart or deploy loses every queued run (the reaper then marks it failed). With
 asking this backend to *ensure* the run is executing until it is terminal, surviving restarts of either side.
 
 The worker never runs a review. It owns delivery; the review pipeline stays here. Everything is idempotent:
-``claim`` is a lease, so a replayed ``ensure`` can never start a second concurrent execution of a run.
+The execution lease is token-fenced (see ``Heartbeat``), so a replayed ``ensure`` cannot start a second concurrent execution
+of a run unless a holder goes silent for longer than the lease, and then it cannot disturb its successor.
 
 Unset (the default) -> ``enabled()`` is False and the legacy in-process path is used unchanged.
 """
@@ -33,8 +34,6 @@ JOB_TTL_S = 7 * 24 * 3600
 SUBMIT_TIMEOUT_S = 5.0
 # A staged job that was never accepted by the worker (process died in between) is re-submitted after this long.
 ORPHAN_AFTER_S = 60
-# Unique per process so a lease can be told apart from one left by a crashed predecessor.
-INSTANCE_ID = uuid.uuid4().hex
 
 
 def _url() -> str:
@@ -116,14 +115,6 @@ def has_job(run_id: str) -> bool:
     return isinstance(store.rget_json(job_key(run_id)), dict)
 
 
-def discard(run_id: str) -> None:
-    for key in (job_key(run_id), _submitted_key(run_id), _lease_key(run_id)):
-        try:
-            store.rdelete(key)
-        except Exception as exc:
-            log.warning("could not clear %s: %s", key, exc)
-
-
 def submit(run_id: str) -> bool:
     """Hand a staged job to the worker. True only when the worker durably accepted it."""
     try:
@@ -142,59 +133,98 @@ def submit(run_id: str) -> bool:
     return True
 
 
-def dispatch(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> bool:
-    """Stage and submit. False means the caller must fall back to in-process dispatch (and the job is cleared)."""
-    try:
-        stage(run_id, agent_cfg, pr)
-    except Exception as exc:
-        log.warning("could not stage run=%s for the durable worker: %s", run_id, exc)
-        return False
-    if submit(run_id):
-        return True
-    discard(run_id)  # a local fallback must not be re-run by the orphan sweep or a late ensure
-    return False
-
-
-def claim(run_id: str) -> bool:
-    """Take the execution lease. False while another live execution holds it."""
-    return bool(store.rset(_lease_key(run_id), INSTANCE_ID, ex=lease_seconds(), nx=True))
-
-
-def lease_alive(run_id: str) -> bool:
-    """True while an executing thread is refreshing the lease (a crashed one lets it expire)."""
-    return bool(store.rget(_lease_key(run_id)))
-
-
-def release(run_id: str) -> None:
-    try:
-        store.rdelete(_lease_key(run_id))
-    except Exception as exc:
-        log.warning("could not release lease for run=%s: %s", run_id, exc)
+def discard_job(run_id: str) -> None:
+    """Drop the staged payload so a late ``ensure`` finds nothing to execute. Leaves any lease alone."""
+    for key in (job_key(run_id), _submitted_key(run_id)):
+        try:
+            store.rdelete(key)
+        except Exception as exc:
+            log.warning("could not clear %s: %s", key, exc)
 
 
 class Heartbeat:
-    """Keeps the lease alive while this process executes the run; stops (and releases) on exit."""
+    """An execution lease for one run, owned by a per-claim token.
 
-    def __init__(self, run_id: str) -> None:
-        self._run_id = run_id
+    Acquire it *before* queueing the work, so a run waiting for a free executor thread keeps its reservation. The
+    token fences both operations: a holder that lost the lease (heartbeat gap longer than the TTL) can neither
+    renew over its successor nor delete the successor's lease.
+    """
+
+    def __init__(self, run_id: str, token: str) -> None:
+        self.run_id = run_id
+        self.token = token
+        self.lost = False
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._beat, name=f"durable-lease-{run_id[:8]}", daemon=True)
+        self._thread.start()
+
+    @classmethod
+    def acquire(cls, run_id: str) -> "Heartbeat | None":
+        """Take the lease and start keeping it alive. ``None`` while another live execution holds it."""
+        token = uuid.uuid4().hex
+        if not store.rset(_lease_key(run_id), token, ex=lease_seconds(), nx=True):
+            return None
+        return cls(run_id, token)
 
     def _beat(self) -> None:
         interval = max(5.0, lease_seconds() / 3)
         while not self._stop.wait(interval):
             try:
-                store.rset(_lease_key(self._run_id), INSTANCE_ID, ex=lease_seconds())
+                if not store.rexpire_if_equal(_lease_key(self.run_id), self.token, lease_seconds()):
+                    self.lost = True
+                    log.error("lease for run=%s was taken over; this execution no longer owns it", self.run_id)
+                    return
             except Exception as exc:
-                log.warning("lease heartbeat failed for run=%s: %s", self._run_id, exc)
+                log.warning("lease heartbeat failed for run=%s: %s", self.run_id, exc)
+
+    def stop(self) -> None:
+        """Stop renewing and release the lease, but only if it is still ours."""
+        self._stop.set()
+        try:
+            store.rdelete_if_equal(_lease_key(self.run_id), self.token)
+        except Exception as exc:
+            log.warning("could not release lease for run=%s: %s", self.run_id, exc)
 
     def __enter__(self) -> "Heartbeat":
-        self._thread.start()
         return self
 
     def __exit__(self, *exc: object) -> None:
-        self._stop.set()
-        release(self._run_id)
+        self.stop()
+
+
+class Handoff:
+    """Outcome of ``dispatch``: the worker accepted the run, or the caller must execute it locally under ``lease``."""
+
+    def __init__(self, accepted: bool, lease: Heartbeat | None = None) -> None:
+        self.accepted = accepted
+        self.lease = lease
+
+
+def dispatch(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> Handoff:
+    """Stage and submit. If the worker did not (or may not have) accept it, decide who executes, exactly once.
+
+    A timed-out submit is ambiguous: the worker may have committed the task. So the local fallback must win the
+    run's lease before it starts. If it cannot, the worker already holds it and the run is theirs; if it can, the
+    staged payload is dropped so a late ``ensure`` from the worker finds nothing and stands down.
+    """
+    try:
+        stage(run_id, agent_cfg, pr)
+    except Exception as exc:
+        log.warning("could not stage run=%s for the durable worker: %s", run_id, exc)
+        return Handoff(False, Heartbeat.acquire(run_id))
+    if submit(run_id):
+        return Handoff(True)
+    lease = Heartbeat.acquire(run_id)
+    if lease is None:
+        log.warning("run=%s: submit was not confirmed but the worker already holds the lease; leaving it to the worker", run_id)
+        return Handoff(True)
+    discard_job(run_id)
+    return Handoff(False, lease)
+
+
+def lease_alive(run_id: str) -> bool:
+    """True while an executing thread is refreshing the lease (a crashed one lets it expire)."""
+    return bool(store.rget(_lease_key(run_id)))
 
 
 def resubmit_orphans() -> int:

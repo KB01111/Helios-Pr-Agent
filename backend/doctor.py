@@ -55,6 +55,15 @@ def _store_problems() -> list[dict[str, str]]:
     return out
 
 
+def _worker_backend_state(health: Any) -> str:
+    """What the worker's /healthz says about its own link to this backend: ok | unauthorized | unreachable | unknown."""
+    try:
+        state = health.json().get("backend")
+    except Exception:
+        return "unknown"
+    return state if state in ("ok", "unauthorized", "unreachable") else "unknown"
+
+
 def _probe_worker() -> list[dict[str, str]]:
     base, token = durable.worker_url(), durable.worker_token()
     try:
@@ -62,10 +71,18 @@ def _probe_worker() -> list[dict[str, str]]:
         if health.status_code != 200:
             return [_problem("durable_unhealthy", "error", f"Durable worker /healthz returned HTTP {health.status_code}.",
                              "Check the worker logs.")]
+        reported = _worker_backend_state(health)
         stats = httpx.get(f"{base}/v1/stats", headers={"Authorization": f"Bearer {token}"}, timeout=PROBE_TIMEOUT_S)
     except Exception as exc:
         return [_problem("durable_unreachable", "error", f"Durable worker not reachable at PI_DURABLE_URL ({type(exc).__name__}).",
                          "Start the worker and make sure the backend can reach that URL. Runs fall back to in-process meanwhile.")]
+    if reported == "unauthorized":
+        return [_problem("durable_token_mismatch", "error", "The durable worker says the backend rejected its token.",
+                         "Use the same PI_DURABLE_TOKEN value on the backend and the worker.")]
+    if reported == "unreachable":
+        return [_problem("durable_worker_cannot_reach_backend", "error",
+                         "The durable worker is up but cannot reach this backend, so it cannot deliver runs.",
+                         "Check the worker's BACKEND_URL and the network between them.")]
     if stats.status_code == 401:
         return [_problem("durable_token_mismatch", "error", "The durable worker rejected PI_DURABLE_TOKEN.",
                          "Use the same PI_DURABLE_TOKEN value on the backend and the worker.")]

@@ -1137,11 +1137,13 @@ _pending_runs = 0
 _pending_lock = threading.Lock()
 
 
-def _fail_run(run_id: str, message: str, retries: int = 3) -> None:
+def _fail_run(run_id: str, message: str, retries: int = 3, *, only_if_active: bool = False) -> None:
     for attempt in range(retries):
-        if _fail_run_once(run_id, message):
+        if _fail_run_once(run_id, message, only_if_active=only_if_active):
             return
         time.sleep(0.2 * (attempt + 1))
+    if only_if_active:
+        return  # never delete or overwrite a record we were only allowed to fail conditionally
     # Last resort so an undispatched record can't linger as "queued".
     try:
         store.rdelete(f"run:{run_id}")
@@ -1149,16 +1151,34 @@ def _fail_run(run_id: str, message: str, retries: int = 3) -> None:
         log.warning("could not remove undispatched run=%s: %s (reaper will fail it)", run_id, exc)
 
 
-def _fail_run_once(run_id: str, message: str) -> bool:
+def _fail_run_once(run_id: str, message: str, *, only_if_active: bool = False) -> bool:
+    key = f"run:{run_id}"
     try:
-        current = store.rget_json(f"run:{run_id}")
+        if only_if_active:
+            # Compare-and-set: a result stored by the pipeline between our read and write is never overwritten.
+            for _ in range(5):
+                raw = store.rget(key)
+                try:
+                    current = json.loads(raw) if raw else None
+                except ValueError:
+                    current = None
+                if not isinstance(current, dict) or current.get("status") not in ("queued", "running"):
+                    return True  # missing or already terminal: nothing to fail
+                logs = current.get("logs")
+                logs = [str(i) for i in logs] if isinstance(logs, list) else []
+                logs.append(f"ERROR: {message}")
+                current.update({"status": "failed", "finished_at": _now_iso(), "logs": logs})
+                if store.rset_if_equal(key, raw, json.dumps(current, separators=(",", ":"))):
+                    return True
+            return False
+        current = store.rget_json(key)
         if not isinstance(current, dict):
             current = {}
         logs = current.get("logs")
         logs = [str(i) for i in logs] if isinstance(logs, list) else []
         logs.append(f"ERROR: {message}")
         current.update({"status": "failed", "finished_at": _now_iso(), "logs": logs})
-        store.rset_json(f"run:{run_id}", current)
+        store.rset_json(key, current)
         return True
     except Exception as exc:
         log.warning("could not persist failure for run=%s: %s", run_id, exc)
@@ -1174,8 +1194,11 @@ def _dispatch_tracked(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str
             _pending_runs -= 1
 
 
-def _enqueue_local(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> None:
-    """Run in this process's bounded thread pool. Lost on restart (the reaper fails it); see ``durable``."""
+def _enqueue_local(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str, lease: Any = None) -> None:
+    """Run in this process's bounded thread pool. Lost on restart (the reaper fails it); see ``durable``.
+
+    ``lease`` is a ``durable.Heartbeat`` already held for this run; it is released when the run ends or cannot start.
+    """
     global _pending_runs
     with _pending_lock:
         full = _pending_runs >= _MAX_PENDING_RUNS
@@ -1183,14 +1206,21 @@ def _enqueue_local(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -
             _pending_runs += 1
     if full:
         log.error("dispatch run=%s rejected: queue full (%d)", run_id, _MAX_PENDING_RUNS)
+        if lease is not None:
+            lease.stop()
         _fail_run(run_id, "run queue is full; try again later")
         return
     try:
-        _RUN_EXECUTOR.submit(_dispatch_tracked, agent_cfg, pr, run_id)
+        if lease is not None:
+            _RUN_EXECUTOR.submit(_run_with_lease, agent_cfg, pr, run_id, lease)
+        else:
+            _RUN_EXECUTOR.submit(_dispatch_tracked, agent_cfg, pr, run_id)
     except RuntimeError as exc:  # executor already shut down
         with _pending_lock:
             _pending_runs -= 1
         log.error("dispatch run=%s could not be queued: %s", run_id, exc)
+        if lease is not None:
+            lease.stop()
         _fail_run(run_id, f"could not be queued: {exc}")
 
 
@@ -1198,18 +1228,24 @@ def enqueue_dispatch(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str)
     """Enqueue a run without blocking the request; the backlog is bounded.
 
     With a Pi Durable worker configured the run is persisted and handed to it, so it survives restarts. If the
-    worker is unreachable the run falls back to the in-process pool rather than being dropped.
+    worker did not accept it, this process executes it, but only after winning the run's lease so the worker and
+    the fallback can never both execute it. Blocking (HTTP to the worker): never call this on the event loop.
     """
+    lease = None
     if durable.enabled():
-        if durable.dispatch(agent_cfg, pr, run_id):
+        handoff = durable.dispatch(agent_cfg, pr, run_id)
+        if handoff.accepted:
             return
+        lease = handoff.lease
         log.warning("durable worker unavailable for run=%s; dispatching in-process", run_id)
-    _enqueue_local(agent_cfg, pr, run_id)
+    _enqueue_local(agent_cfg, pr, run_id, lease)
 
 
-def _run_with_lease(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> None:
-    with durable.Heartbeat(run_id):
+def _run_with_lease(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str, lease: Any) -> None:
+    try:
         _dispatch_tracked(agent_cfg, pr, run_id)
+    finally:
+        lease.stop()
 
 
 def durable_ensure(run_id: str) -> str:
@@ -1226,28 +1262,30 @@ def durable_ensure(run_id: str) -> str:
     job = durable.load(run_id)
     if job is None:
         return "missing"
-    if not durable.claim(run_id):
+    # Taken before queueing and kept alive from now on, so waiting for a free executor thread cannot let it lapse.
+    lease = durable.Heartbeat.acquire(run_id)
+    if lease is None:
         return "running"  # another live execution holds the lease
     # The run may have finished (and released its lease) between the status read above and this claim.
     # Re-read under the lease so a completed review is never submitted a second time.
     latest = store.rget_json(f"run:{run_id}")
     latest_status = latest.get("status") if isinstance(latest, dict) else None
     if latest_status not in ("queued", "running"):
-        durable.release(run_id)
+        lease.stop()
         return "failed" if latest_status == "failed" else "done"
     with _pending_lock:
         full = _pending_runs >= _MAX_PENDING_RUNS
         if not full:
             _pending_runs += 1
     if full:
-        durable.release(run_id)
+        lease.stop()
         return "busy"
     try:
-        _RUN_EXECUTOR.submit(_run_with_lease, *job, run_id)
+        _RUN_EXECUTOR.submit(_run_with_lease, *job, run_id, lease)
     except RuntimeError:
         with _pending_lock:
             _pending_runs -= 1
-        durable.release(run_id)
+        lease.stop()
         return "busy"
     return "started"
 
@@ -1358,11 +1396,12 @@ def _reap_stale_queued_runs() -> None:
             is_running = rec.get("status") == "running"
             run_cutoff = datetime.now(timezone.utc) - timedelta(seconds=STALE_RUNNING_S) if is_running else cutoff
             owned = durable.enabled() and durable.has_job(str(rec.get("run_id") or ""))
-            if owned and not is_running:
-                # Owned by the durable worker, which keeps delivering it across restarts and gives up on its own.
+            if owned:
+                if durable.lease_alive(str(rec.get("run_id"))):
+                    continue  # an executing thread is heartbeating: a long review is not stale
+                # Queued or interrupted mid-run, either way the worker re-delivers it until its own deadline, so
+                # the generic 15 min / 60 min cutoffs must not fail it first (e.g. after a backend restart).
                 run_cutoff = datetime.now(timezone.utc) - timedelta(seconds=durable.max_age_seconds() + 3600)
-            elif owned and durable.lease_alive(str(rec.get("run_id"))):
-                continue  # a long review whose executing thread is still heartbeating is not stale
             stamp = rec.get("started_at") if is_running and rec.get("started_at") else rec.get("created_at", "")
             try:
                 created = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
@@ -1716,7 +1755,11 @@ async def _create_runs(matched, repo, pr_number, sha, action, pr_ctx, run_ids, t
         pending.append((agent_cfg, run_id))
     # Dispatch only once every record is persisted.
     for agent_cfg, run_id in pending:
-        tasks.add_task(enqueue_dispatch, agent_cfg, pr_ctx.model_dump(), run_id)
+        if isinstance(tasks, _DirectTasks):
+            # Inline callers are on the event loop; enqueue_dispatch may block on the durable worker's HTTP call.
+            await asyncio.to_thread(enqueue_dispatch, agent_cfg, pr_ctx.model_dump(), run_id)
+        else:
+            tasks.add_task(enqueue_dispatch, agent_cfg, pr_ctx.model_dump(), run_id)
 
 
 class _DirectTasks:
@@ -2568,11 +2611,10 @@ async def durable_ensure_run(run_id: str, request: Request) -> dict[str, str]:
 @app.post("/internal/durable/runs/{run_id}/give-up")
 async def durable_give_up(run_id: str, request: Request, body: dict[str, Any] = Body(default_factory=dict)) -> dict[str, bool]:
     _require_durable(request, run_id)
-    record = await asyncio.to_thread(store.rget_json, f"run:{run_id}")
-    if isinstance(record, dict) and record.get("status") in ("queued", "running"):
-        reason = str(body.get("reason") or "durable worker gave up")[:200]
-        await asyncio.to_thread(_fail_run, run_id, f"durable delivery abandoned: {reason}")
-    await asyncio.to_thread(durable.discard, run_id)
+    reason = str(body.get("reason") or "durable worker gave up")[:200]
+    # Conditional: a run that completed in the meantime keeps its result.
+    await asyncio.to_thread(_fail_run, run_id, f"durable delivery abandoned: {reason}", only_if_active=True)
+    await asyncio.to_thread(durable.discard_job, run_id)
     return {"ok": True}
 
 

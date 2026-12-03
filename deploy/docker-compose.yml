@@ -33,6 +33,9 @@ services:
     environment:
       # Derived, never typed by hand: these override anything in .env.
       REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD (openssl rand -hex 24)}@redis:6379/0
+      PORT: "8000" # pinned: the published port and the worker's BACKEND_URL assume it
+      # Required: the backend is published, and with no token it would treat every request as authenticated.
+      BACKEND_API_TOKEN: ${BACKEND_API_TOKEN:?set BACKEND_API_TOKEN (openssl rand -hex 24)}
       PI_DURABLE_URL: http://durable:8787
       PI_DURABLE_TOKEN: ${PI_DURABLE_TOKEN:?set PI_DURABLE_TOKEN (openssl rand -hex 24)}
     ports:

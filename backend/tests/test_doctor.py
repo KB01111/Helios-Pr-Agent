@@ -20,15 +20,23 @@ def ids(result):
 
 
 class Resp:
-    def __init__(self, status):
+    def __init__(self, status, body=None):
         self.status_code = status
+        self._body = body
+
+    def json(self):
+        if self._body is None:
+            raise ValueError("no body")
+        return self._body
 
 
-def worker(monkeypatch, healthz=200, stats=200, boom=None):
+def worker(monkeypatch, healthz=200, stats=200, boom=None, backend="ok"):
     def fake_get(url, **kw):
         if boom:
             raise boom
-        return Resp(healthz if url.endswith("/healthz") else stats)
+        if url.endswith("/healthz"):
+            return Resp(healthz, {"ok": True, "backend": backend})
+        return Resp(stats)
 
     monkeypatch.setattr(doctor.httpx, "get", fake_get)
 
@@ -93,6 +101,23 @@ def test_token_mismatch(monkeypatch):
     r = doctor.diagnose(fresh=True)
     assert ids(r) == {"durable_token_mismatch"}
     assert "same PI_DURABLE_TOKEN" in r["problems"][0]["fix"]
+
+
+def test_worker_up_but_cannot_reach_the_backend(monkeypatch):
+    with_redis(monkeypatch)
+    monkeypatch.setenv("PI_DURABLE_URL", "http://w:1")
+    monkeypatch.setenv("PI_DURABLE_TOKEN", "t")
+    worker(monkeypatch, backend="unreachable")
+    r = doctor.diagnose(fresh=True)
+    assert ids(r) == {"durable_worker_cannot_reach_backend"} and r["ok"] is False
+
+
+def test_worker_reports_its_token_was_rejected_by_the_backend(monkeypatch):
+    with_redis(monkeypatch)
+    monkeypatch.setenv("PI_DURABLE_URL", "http://w:1")
+    monkeypatch.setenv("PI_DURABLE_TOKEN", "t")
+    worker(monkeypatch, backend="unauthorized")
+    assert ids(doctor.diagnose(fresh=True)) == {"durable_token_mismatch"}
 
 
 def test_correct_setup_is_clean(monkeypatch):
