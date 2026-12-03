@@ -699,7 +699,7 @@ async def collect_signals(
     )
 
     custom_failures: list[dict[str, Any]] = []
-    if custom_check_failures:
+    if custom_check_failures is not None:
         for row in custom_check_failures:
             if isinstance(row, dict):
                 custom_failures.append({
@@ -707,7 +707,18 @@ async def collect_signals(
                     "mode": "error" if str(row.get("mode") or "").lower() == "error" else "warning",
                     "detail": str(row.get("detail") or ""),
                 })
-    # Keep agent_config accepted cleanly for forward compatibility with pre-merge check configs.
+    else:
+        stored_checks = store.rget_json(dm.custom_checks_key(repo, pr_num))
+        if isinstance(stored_checks, dict):
+            stored_sha = str(stored_checks.get("head_sha") or "").strip().lower()
+            if not head_sha or not stored_sha or stored_sha == head_sha.lower():
+                for row in stored_checks.get("checks") or []:
+                    if isinstance(row, dict) and row.get("passed") is False:
+                        custom_failures.append({
+                            "name": str(row.get("name") or "Custom check"),
+                            "mode": "error" if str(row.get("mode") or "").lower() == "error" else "warning",
+                            "detail": str(row.get("detail") or ""),
+                        })
     _ = agent_config
 
     signals = MergeSignals(

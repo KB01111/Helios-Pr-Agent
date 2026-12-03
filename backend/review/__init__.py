@@ -42,7 +42,9 @@ from .pipeline import (
     PROFILE_THRESHOLDS,
     LLMCallError,
     call_llm,
+    evaluate_pre_merge_checks,
     extract_json,
+    extract_linked_issue_numbers,
     generate_findings,
     generate_walkthrough,
     strip_code_fences,
@@ -53,6 +55,7 @@ from .publisher import (
     find_finding_by_comment_id,
     findings_index_key,
     format_inline_comment,
+    get_custom_check_results,
     get_last_reviewed_sha,
     list_pr_findings,
     mark_outdated_findings,
@@ -60,10 +63,12 @@ from .publisher import (
     publish_review,
     render_summary_comment,
     run_structured_review,
+    save_custom_check_results,
     save_pr_findings,
     set_finding_state,
     set_last_reviewed_sha,
 )
+from .scanner import SCAN_RULES, ScanRule, scan_diff_file, scan_parsed_diff
 
 __all__ = [
     # config

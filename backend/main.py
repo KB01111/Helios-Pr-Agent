@@ -2235,6 +2235,88 @@ async def github_app_fix_webhook(body: WebhookFixBody, request: Request) -> dict
         raise HTTPException(status_code=502, detail=str(exc))
 
 
+class AutoConfigureAppBody(BaseModel):
+    base_url: str | None = None
+    force_webhook: bool = False
+    enable_repos: bool = False
+
+
+@app.post("/github-app/auto-configure")
+async def github_app_auto_configure(
+    request: Request,
+    body: AutoConfigureAppBody = Body(default_factory=AutoConfigureAppBody),
+) -> dict[str, Any]:
+    """Automatically verify GitHub App health, fix webhook URL if needed, discover
+    installed repositories, and attach them to a default reviewer agent."""
+    _require_auth(request)
+    await asyncio.to_thread(runtime_settings.refresh)
+    health = await github_app.health()
+    if not health.get("configured"):
+        return {
+            "configured": False,
+            "ok": False,
+            "slug": None,
+            "name": None,
+            "webhook_fixed": False,
+            "webhook_url": None,
+            "agent_created": False,
+            "agent_name": None,
+            "installed_count": 0,
+            "newly_enabled": [],
+            "total_enabled": 0,
+            "install_url": None,
+            "problems": health.get("problems") or ["GitHub App credentials are not set on the backend"],
+        }
+
+    problems: list[str] = []
+    webhook_fixed = False
+    webhook_url = str(health.get("webhook_url") or "")
+    target_base = (body.base_url or "").strip()
+    is_placeholder = (not webhook_url) or ("example.com" in webhook_url) or (not webhook_url.startswith("https://"))
+    if target_base and (
+        is_placeholder or (body.force_webhook and webhook_url != f"{target_base.rstrip('/')}/webhooks/github")
+    ):
+        try:
+            fixed = await github_app.set_webhook_url(target_base)
+            webhook_url = str(fixed.get("url") or webhook_url)
+            webhook_fixed = True
+        except (ValueError, github_app.GitHubAppError) as exc:
+            problems.append(str(exc))
+
+    repos_info = await github_app.list_repositories()
+    installed = [r for r in (repos_info.get("repositories") or []) if isinstance(r, dict)]
+    problems.extend(repos_info.get("problems") or [])
+
+    sync_out: dict[str, Any] = {"agent_created": False, "agent_name": None, "newly_enabled": [], "total_enabled": 0}
+    if body.enable_repos:
+        non_archived = [
+            str(r.get("full_name") or "")
+            for r in installed
+            if not r.get("archived") and r.get("full_name")
+        ]
+        sync_out = await asyncio.to_thread(events.sync_installed_repos_to_agents, non_archived, [])
+
+    if webhook_fixed:
+        health = await github_app.health()
+
+    all_problems = list(dict.fromkeys([*(health.get("problems") or []), *problems]))
+    return {
+        "configured": True,
+        "ok": len(all_problems) == 0,
+        "slug": health.get("slug"),
+        "name": health.get("name"),
+        "webhook_fixed": webhook_fixed,
+        "webhook_url": health.get("webhook_url") or webhook_url or None,
+        "agent_created": bool(sync_out.get("agent_created")),
+        "agent_name": sync_out.get("agent_name"),
+        "installed_count": len(installed),
+        "newly_enabled": list(sync_out.get("newly_enabled") or []),
+        "total_enabled": int(sync_out.get("total_enabled") or 0),
+        "install_url": repos_info.get("install_url"),
+        "problems": all_problems,
+    }
+
+
 @app.post("/config/test")
 async def config_test(body: ConfigTestBody, request: Request) -> dict[str, Any]:
     """Live connectivity check for one provider. Never returns secret values."""
@@ -2568,10 +2650,13 @@ def get_pull_readiness(owner: str, name: str, pr_number: int, request: Request) 
     _require_auth(request)
     repo = _require_repo(owner, name)
     pr_num = _require_pr_number(pr_number)
+    checks_rec = review_mod.get_custom_check_results(repo, pr_num) or {}
     return {
         "report": merge_mod.get_stored_readiness(repo, pr_num),
         "findings": review_mod.list_pr_findings(repo, pr_num),
         "activity_stale": events.is_dirty(repo, pr_num),
+        "pre_merge_checks": checks_rec.get("checks") or [],
+        "linked_issues": checks_rec.get("linked_issues") or [],
     }
 
 
@@ -2715,6 +2800,197 @@ async def get_repo_config(
         target_ref = "main"
     cfg, source = await review_mod.load_repo_config_with_source(repo, target_ref, token)
     return {"repo": repo, "config": cfg.model_dump(), "source": source}
+
+
+@app.get("/repos/{owner}/{name}/pulls")
+async def list_repo_pulls(
+    owner: str,
+    name: str,
+    request: Request,
+    state: str = Query(default="open"),
+    limit: int = Query(default=30, ge=1, le=100),
+) -> dict[str, Any]:
+    """List pull requests directly from GitHub for a repository so users can trigger reviews on any PR."""
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    gh_state = state if state in ("open", "closed", "all") else "open"
+    await asyncio.to_thread(runtime_settings.refresh)
+    token, _ = await github_app.token_for_repo(repo)
+    if not token:
+        raise HTTPException(status_code=503, detail="no GitHub credentials configured for this repository")
+    import httpx
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(
+                f"https://api.github.com/repos/{repo}/pulls",
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "Authorization": f"Bearer {token}",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                },
+                params={"state": gh_state, "per_page": limit, "sort": "updated", "direction": "desc"},
+            )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"GitHub request failed: {type(exc).__name__}")
+    if resp.status_code != 200:
+        raise HTTPException(status_code=resp.status_code if resp.status_code < 500 else 502, detail=f"GitHub returned HTTP {resp.status_code}")
+    raw = resp.json()
+    items: list[dict[str, Any]] = []
+    if isinstance(raw, list):
+        for pr in raw:
+            if not isinstance(pr, dict):
+                continue
+            user = pr.get("user") if isinstance(pr.get("user"), dict) else {}
+            head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
+            base = pr.get("base") if isinstance(pr.get("base"), dict) else {}
+            items.append({
+                "number": pr.get("number"),
+                "title": str(pr.get("title") or ""),
+                "state": str(pr.get("state") or "open"),
+                "draft": bool(pr.get("draft", False)),
+                "author": str(user.get("login") or ""),
+                "url": str(pr.get("html_url") or ""),
+                "head_ref": str(head.get("ref") or ""),
+                "base_ref": str(base.get("ref") or ""),
+                "updated_at": str(pr.get("updated_at") or ""),
+            })
+    return {"repo": repo, "items": items}
+
+
+@app.get("/analytics")
+def get_analytics(
+    request: Request,
+    repo: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """Aggregate PR readiness, review findings quality, memory, and run telemetry from Redis."""
+    _require_auth(request)
+    clean_repo = (repo or "").strip() or None
+    if clean_repo is not None and not dm.valid_repo(clean_repo):
+        raise HTTPException(status_code=400, detail="invalid repository name")
+    repo_low = clean_repo.lower() if clean_repo else None
+
+    # 1. PR Inbox & Readiness metrics
+    all_prs = merge_mod.list_inbox_prs(repo=clean_repo, state="all")
+    bands = {"ready": 0, "ready_with_nits": 0, "needs_work": 0, "blocked": 0}
+    open_prs = 0
+    merged_prs = 0
+    scores: list[int] = []
+    for pr in all_prs:
+        st = str(pr.get("state") or "open").lower()
+        if st == "open":
+            open_prs += 1
+        elif st == "merged":
+            merged_prs += 1
+        b = str(pr.get("band") or "needs_work")
+        if b in bands:
+            bands[b] += 1
+        try:
+            scores.append(int(pr.get("score")))
+        except (TypeError, ValueError):
+            pass
+    avg_score = round(sum(scores) / len(scores), 1) if scores else None
+
+    # 2. Findings quality breakdown
+    finding_prefix = f"finding:{repo_low}:*" if repo_low else "finding:*"
+    f_keys = store.rkeys(finding_prefix)
+    by_severity = {"critical": 0, "major": 0, "minor": 0, "nit": 0}
+    by_category: dict[str, int] = {}
+    by_state = {"open": 0, "resolved": 0, "dismissed": 0, "outdated": 0}
+    by_source = {"llm": 0, "tool": 0, "memory": 0}
+    total_findings = 0
+    for rec in store.rget_json_many(f_keys) if f_keys else []:
+        if not isinstance(rec, dict):
+            continue
+        total_findings += 1
+        sev = str(rec.get("severity") or "minor").lower()
+        if sev in by_severity:
+            by_severity[sev] += 1
+        cat = str(rec.get("category") or "maintainability").lower()
+        by_category[cat] = by_category.get(cat, 0) + 1
+        fst = str(rec.get("state") or "open").lower()
+        if fst in by_state:
+            by_state[fst] += 1
+        src = str(rec.get("source") or "llm").lower()
+        if src in by_source:
+            by_source[src] += 1
+
+    actionable = by_state["open"] + by_state["resolved"]
+    denom = actionable + by_state["dismissed"]
+    signal_rate = round((actionable / denom) * 100, 1) if denom > 0 else None
+
+    # 3. Repo memory metrics
+    mem_prefix = f"mem:{repo_low}:*" if repo_low else "mem:*"
+    m_keys = store.rkeys(mem_prefix)
+    mem_status = {"active": 0, "pending": 0, "archived": 0}
+    mem_kind = {"learning": 0, "dismissed_pattern": 0, "repo_fact": 0, "incident": 0}
+    top_learnings: list[dict[str, Any]] = []
+    for k, rec in zip(m_keys, store.rget_json_many(m_keys)) if m_keys else []:
+        if not isinstance(rec, dict):
+            continue
+        mst = str(rec.get("status") or "active").lower()
+        if mst in mem_status:
+            mem_status[mst] += 1
+        mk = str(rec.get("kind") or "learning").lower()
+        if mk in mem_kind:
+            mem_kind[mk] += 1
+        if mst == "active":
+            parts = k.split(":", 2)
+            m_repo = parts[1] if len(parts) >= 2 else ""
+            top_learnings.append({
+                "id": str(rec.get("id") or ""),
+                "repo": m_repo,
+                "kind": mk,
+                "text": str(rec.get("text") or "")[:160],
+                "hits": int(rec.get("hits") or 0),
+                "blocking": bool(rec.get("blocking", False)),
+            })
+    top_learnings.sort(key=lambda x: (-x["hits"], x["text"]))
+
+    # 4. Run telemetry
+    run_keys = store.rkeys("run:*")
+    run_counts = {"total": 0, "completed": 0, "failed": 0, "queued": 0, "running": 0}
+    for rec in store.rget_json_many(run_keys) if run_keys else []:
+        if not isinstance(rec, dict):
+            continue
+        if repo_low and str(rec.get("repo") or "").lower() != repo_low:
+            continue
+        run_counts["total"] += 1
+        rst = str(rec.get("status") or "").lower()
+        if rst in ("completed", "succeeded", "done", "completed_no_comment"):
+            run_counts["completed"] += 1
+        elif rst in ("failed", "error"):
+            run_counts["failed"] += 1
+        elif rst == "queued":
+            run_counts["queued"] += 1
+        elif rst in ("running", "approved"):
+            run_counts["running"] += 1
+
+    return {
+        "repo": clean_repo,
+        "prs": {
+            "total": len(all_prs),
+            "open": open_prs,
+            "merged": merged_prs,
+            "avg_score": avg_score,
+            "bands": bands,
+        },
+        "findings": {
+            "total": total_findings,
+            "by_severity": by_severity,
+            "by_category": by_category,
+            "by_state": by_state,
+            "by_source": by_source,
+            "signal_rate": signal_rate,
+        },
+        "memory": {
+            "total": sum(mem_status.values()),
+            "by_status": mem_status,
+            "by_kind": mem_kind,
+            "top_learnings": top_learnings[:6],
+        },
+        "runs": run_counts,
+    }
 
 
 # Decision layer routes: /autonomy, /daemon/*, /decisions/*

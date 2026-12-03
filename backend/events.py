@@ -244,29 +244,132 @@ async def route(
 # ---------------------------------------------------------------------------
 
 
+def sync_installed_repos_to_agents(
+    added: list[str] | None = None,
+    removed: list[str] | None = None,
+) -> dict[str, Any]:
+    """Automatically attach newly installed GitHub App repos to an agent (creating
+    a Default reviewer if none exists) and detach uninstalled/removed repos."""
+    clean_add = [r for r in (added or []) if dm.valid_repo(r)]
+    clean_rm = {r.lower() for r in (removed or []) if dm.valid_repo(r)}
+    if not clean_add and not clean_rm:
+        return {"agent_created": False, "newly_enabled": [], "removed": [], "total_enabled": 0}
+
+    with store.key_lock("agents:autosync"):
+        keys = sorted(store.rkeys("agent:*"))
+        agents = [cfg for cfg in store.rget_json_many(keys) if isinstance(cfg, dict)] if keys else []
+        agent_created = False
+
+        # Detach removed repos across all agents
+        detached: list[str] = []
+        if clean_rm:
+            for ag in agents:
+                old_targets = [str(r) for r in (ag.get("target_repos") or []) if isinstance(r, str)]
+                next_targets = [r for r in old_targets if r.lower() not in clean_rm]
+                if len(next_targets) != len(old_targets):
+                    detached.extend(r for r in old_targets if r.lower() in clean_rm)
+                    ag["target_repos"] = next_targets
+                    aid = str(ag.get("id") or "").strip()
+                    if aid:
+                        store.rset_json(f"agent:{aid}", ag)
+
+        # Attach newly installed repos not yet covered by any agent
+        newly_enabled: list[str] = []
+        covered = {
+            str(r).lower()
+            for ag in agents
+            for r in (ag.get("target_repos") or [])
+            if isinstance(r, str)
+        }
+        missing = [r for r in clean_add if r.lower() not in covered]
+        if missing:
+            if not agents:
+                default_agent: dict[str, Any] = {
+                    "id": "default-reviewer",
+                    "name": "Default reviewer",
+                    "system_prompt": "",
+                    "target_repos": list(dict.fromkeys(missing)),
+                    "trigger": "on_commit",
+                    "trigger_label": None,
+                    "runtime_mode": "review_only",
+                    "profile": "chill",
+                    "memory_enabled": True,
+                    "merge_gate": "advisory",
+                    "score_threshold": 85,
+                    "path_instructions": [],
+                    "tools": ["security"],
+                    "chat_enabled": True,
+                    "autofix": "suggest",
+                }
+                store.rset_json("agent:default-reviewer", default_agent)
+                agents.append(default_agent)
+                agent_created = True
+                newly_enabled = list(default_agent["target_repos"])
+            else:
+                target = agents[0]
+                old_targets = [str(r) for r in (target.get("target_repos") or []) if isinstance(r, str)]
+                seen_low = {r.lower() for r in old_targets}
+                for repo_name in missing:
+                    if repo_name.lower() not in seen_low:
+                        old_targets.append(repo_name)
+                        seen_low.add(repo_name.lower())
+                        newly_enabled.append(repo_name)
+                target["target_repos"] = old_targets
+                aid = str(target.get("id") or "default-reviewer").strip()
+                target["id"] = aid
+                store.rset_json(f"agent:{aid}", target)
+
+        total_covered = {
+            str(r).lower()
+            for ag in agents
+            for r in (ag.get("target_repos") or [])
+            if isinstance(r, str)
+        }
+        return {
+            "agent_created": agent_created,
+            "agent_name": str(agents[0].get("name") or "Default reviewer") if agents else None,
+            "newly_enabled": newly_enabled,
+            "removed": detached,
+            "total_enabled": len(total_covered),
+        }
+
+
 @on("installation")
 async def _installation(ctx: EventContext) -> dict[str, Any]:
     inst = _int(ctx.payload, "installation", "id")
     repos = [r for r in (ctx.payload.get("repositories") or []) if isinstance(r, dict)]
     names = [n for n in (_str(r, "full_name") for r in repos) if dm.valid_repo(n)]
+    to_remove: list[str] = []
     for name in names:
         if ctx.action in ("deleted", "suspend"):
             await asyncio.to_thread(github_app.forget_installation, name)
+            if ctx.action == "deleted":
+                to_remove.append(name)
         elif ctx.action in ("created", "unsuspend", "new_permissions_accepted"):
             await asyncio.to_thread(github_app.remember_installation, name, inst)
-    return {"repos": len(names)}
+    sync_out = (
+        await asyncio.to_thread(sync_installed_repos_to_agents, [], to_remove)
+        if to_remove
+        else {}
+    )
+    return {"repos": len(names), **({"auto_configured": sync_out} if sync_out else {})}
 
 
 @on("installation_repositories")
 async def _installation_repositories(ctx: EventContext) -> dict[str, Any]:
     inst = _int(ctx.payload, "installation", "id")
-    added = [_str(r, "full_name") for r in (ctx.payload.get("repositories_added") or []) if isinstance(r, dict)]
-    removed = [_str(r, "full_name") for r in (ctx.payload.get("repositories_removed") or []) if isinstance(r, dict)]
-    for name in filter(dm.valid_repo, added):
+    added = [n for n in (_str(r, "full_name") for r in (ctx.payload.get("repositories_added") or []) if isinstance(r, dict)) if dm.valid_repo(n)]
+    removed = [n for n in (_str(r, "full_name") for r in (ctx.payload.get("repositories_removed") or []) if isinstance(r, dict)) if dm.valid_repo(n)]
+    for name in added:
         await asyncio.to_thread(github_app.remember_installation, name, inst)
-    for name in filter(dm.valid_repo, removed):
+    for name in removed:
         await asyncio.to_thread(github_app.forget_installation, name)
-    return {"added": len(added), "removed": len(removed)}
+    sync_out = (
+        await asyncio.to_thread(sync_installed_repos_to_agents, [], removed)
+        if removed
+        else {}
+    )
+    return {"added": len(added), "removed": len(removed), **({"auto_configured": sync_out} if sync_out else {})}
 
 
 @on("pull_request")

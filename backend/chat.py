@@ -95,6 +95,16 @@ _COMMAND_ALIASES: dict[str, str] = {
     "help": "help",
     "commands": "help",
     "ask": "ask",
+    "describe": "describe",
+    "summary": "describe",
+    "summarize": "describe",
+    "tests": "tests",
+    "test": "tests",
+    "generate-tests": "tests",
+    "unit-tests": "tests",
+    "security": "security",
+    "audit": "security",
+    "sec": "security",
 }
 
 _SEVERITY_RANK = {"critical": 4, "major": 3, "minor": 2, "nit": 1}
@@ -105,6 +115,25 @@ _ASK_SYSTEM_PROMPT = (
     "Do not speculate about code not shown. Keep replies clear, direct, and under 250 words."
 )
 
+_DESCRIBE_SYSTEM_PROMPT = (
+    "You are PR Agent writing a crisp, ready-to-paste GitHub Pull Request description grounded strictly in the diff. "
+    "Format as Markdown with sections: `### Summary` (2-3 sentences), `### Key Changes` (concise bullet list by component/file), "
+    "and `### Testing & Verification` (concrete checklist). Keep it under 300 words and do not invent unshown changes."
+)
+
+_TESTS_SYSTEM_PROMPT = (
+    "You are PR Agent generating focused, high-value unit tests for the changed code in this PR diff. "
+    "Match the language and test framework implied by the repository and diff. "
+    "Cover critical logic, boundary inputs, and error paths. Keep output concise with runnable fenced code blocks."
+)
+
+_SECURITY_SYSTEM_PROMPT = (
+    "You are PR Agent performing a focused security audit of a pull request diff. "
+    "Check for injection, auth/authorization bypasses, SSRF, secret exposure, unsafe deserialization, and race conditions. "
+    "Report only concrete, diff-grounded concerns with severity (`critical`/`major`/`minor`) and remediation; "
+    "if none are found beyond the static scan, state that clearly in 2 sentences."
+)
+
 _HELP_TEXT = """**PR Agent commands**
 
 - `@pr-agent remember <rule>` *(or `learn`)* — Save a repo-specific convention (scoped to the current file on inline threads)
@@ -112,6 +141,9 @@ _HELP_TEXT = """**PR Agent commands**
 - `@pr-agent resolve` — Mark the finding on this thread as resolved
 - `@pr-agent review` *(or `re-review`)* — Trigger a fresh review of this PR
 - `@pr-agent readiness` *(or `score`)* — Recompute and report the merge-readiness score
+- `@pr-agent describe [apply]` *(or `summary`)* — Generate a structured PR description from the diff (`apply` updates the PR body)
+- `@pr-agent tests [focus]` *(or `generate-tests`)* — Generate targeted unit tests for the diff's edge cases
+- `@pr-agent security` *(or `audit`)* — Run a focused static + LLM security audit of the PR diff
 - `@pr-agent ask <question>` *(or any question after the mention)* — Ask about this PR grounded in the diff and repo memory
 - `@pr-agent help` — Show this command list"""
 
@@ -436,6 +468,7 @@ async def _answer_question(
     path: str = "",
     token: str = "",
     client: httpx.AsyncClient | None = None,
+    system_prompt: str = _ASK_SYSTEM_PROMPT,
 ) -> tuple[str, dict[str, Any]]:
     """Answer a PR question via the configured LLM provider grounded in PR diff + repo memory."""
     llm_provider = resolve_llm_provider(os.environ.get("LLM_PROVIDER"))
@@ -498,7 +531,7 @@ async def _answer_question(
             **extra_headers,
         }
         messages = [
-            {"role": "system", "content": _ASK_SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ]
 
@@ -865,6 +898,111 @@ async def handle_pr_mention(
 
     elif cmd == "help":
         reply_text = _HELP_TEXT
+
+    elif cmd == "describe":
+        apply_body = arg.strip().lower() in ("apply", "--apply", "update")
+        prompt_q = (
+            "Write a structured PR description for this pull request based on the diff."
+            if not arg.strip() or apply_body
+            else f"Write a structured PR description focusing on: {arg.strip()}"
+        )
+        desc_text, meta = await _answer_question(
+            repo,
+            pr_num,
+            prompt_q,
+            path=path,
+            token=token,
+            client=client,
+            system_prompt=_DESCRIBE_SYSTEM_PROMPT,
+        )
+        result["describe"] = meta
+        updated_pr = False
+        if apply_body and meta.get("ok") and token:
+            client_cm = contextlib.nullcontext(client) if client is not None else httpx.AsyncClient(timeout=30.0)
+            async with client_cm as http:
+                try:
+                    presp = await http.patch(
+                        f"{GITHUB_API}/repos/{repo}/pulls/{pr_num}",
+                        headers={
+                            "Authorization": f"Bearer {token}",
+                            "Accept": "application/vnd.github+json",
+                            "X-GitHub-Api-Version": "2022-11-28",
+                        },
+                        json={"body": desc_text},
+                    )
+                    updated_pr = presp.status_code in (200, 201)
+                except Exception as exc:
+                    log.warning("chat.describe: PR body update failed (%s)", type(exc).__name__)
+        result["describe"]["applied"] = updated_pr
+        if updated_pr:
+            reply_text = f"Updated PR #{pr_num} description:\n\n{desc_text}"
+        else:
+            reply_text = desc_text
+
+    elif cmd == "tests":
+        focus = f" Focus specifically on: {arg.strip()}" if arg.strip() else ""
+        tests_text, meta = await _answer_question(
+            repo,
+            pr_num,
+            f"Generate targeted unit tests covering the changed logic and edge cases.{focus}",
+            path=path,
+            token=token,
+            client=client,
+            system_prompt=_TESTS_SYSTEM_PROMPT,
+        )
+        result["tests"] = meta
+        reply_text = tests_text
+
+    elif cmd == "security":
+        static_hits: list[dict[str, Any]] = []
+        if token:
+            try:
+                try:
+                    from review.diff import parse_unified_diff
+                    from review.scanner import scan_parsed_diff
+                except ImportError:
+                    from backend.review.diff import parse_unified_diff  # type: ignore[no-redef]
+                    from backend.review.scanner import scan_parsed_diff  # type: ignore[no-redef]
+                client_cm = contextlib.nullcontext(client) if client is not None else httpx.AsyncClient(timeout=30.0)
+                async with client_cm as http:
+                    _, raw_diff = await _fetch_pr_context(http, repo, pr_num, token)
+                if raw_diff:
+                    parsed_sec = parse_unified_diff(raw_diff)
+                    for hit in scan_parsed_diff(parsed_sec):
+                        static_hits.append(hit.model_dump())
+            except Exception as exc:
+                log.warning("chat.security: static scan failed (%s)", type(exc).__name__)
+
+        sec_prompt = (
+            "Perform a focused security audit of the diff."
+            + (f" Specific focus: {arg.strip()}" if arg.strip() else "")
+        )
+        sec_text, meta = await _answer_question(
+            repo,
+            pr_num,
+            sec_prompt,
+            path=path,
+            token=token,
+            client=client,
+            system_prompt=_SECURITY_SYSTEM_PROMPT,
+        )
+        result["security"] = {**meta, "static_findings_count": len(static_hits)}
+        if static_hits:
+            bullet_lines = [
+                f"- **{h['severity'].upper()}** `{h['file']}:{h['start_line']}` — {h['title']}"
+                for h in static_hits[:10]
+            ]
+            reply_text = (
+                f"### Static security scan ({len(static_hits)} hit{'s' if len(static_hits) != 1 else ''})\n"
+                + "\n".join(bullet_lines)
+                + (f"\n\n### Deep security review\n{sec_text}" if meta.get("ok") else "")
+            )
+        else:
+            reply_text = (
+                f"### Security audit\n_Static scanner found 0 deterministic secret/pattern hits._\n\n{sec_text}"
+                if meta.get("ok")
+                else f"Static scanner found 0 deterministic hits. ({sec_text})"
+            )
 
     elif cmd == "ask":
         if not arg.strip():

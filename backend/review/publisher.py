@@ -60,11 +60,14 @@ from .diff import (
 from .pipeline import (
     LLMCallError,
     LLMCallable,
+    evaluate_pre_merge_checks,
+    extract_linked_issue_numbers,
     generate_findings,
     generate_walkthrough,
     resolve_llm_runtime,
     verify_and_filter_findings,
 )
+from .scanner import scan_parsed_diff
 
 log = logging.getLogger("pr-agent.review.publisher")
 
@@ -591,6 +594,8 @@ def render_summary_comment(
     applied_learnings: Sequence[dict[str, Any] | str] | None = None,
     fallback_findings: Sequence[dict[str, Any]] | None = None,
     cut_notes: Sequence[str] | None = None,
+    pre_merge_checks: Sequence[dict[str, Any]] | None = None,
+    linked_issues: Sequence[dict[str, Any]] | None = None,
 ) -> str:
     """Render the sticky PR summary issue comment (with marker, walkthrough, file table,
     effort badge, Mermaid diagram, findings table, applied learnings, and 422 fallback block)."""
@@ -671,6 +676,36 @@ def render_summary_comment(
             header = f"#### `{f.get('file')}:{loc_range}` ({f.get('side', 'RIGHT')})"
             fb_blocks.append(f"{header}\n\n{format_inline_comment(f)}")
         sections.append("\n\n".join(fb_blocks))
+
+    if pre_merge_checks:
+        chk_rows = ["| Check | Mode | Status | Notes |", "|---|---|---|---|"]
+        for chk in pre_merge_checks:
+            if not isinstance(chk, dict):
+                continue
+            cname = _escape_md_cell(str(chk.get("name") or "Check"))
+            cmode = f"`{_escape_md_cell(str(chk.get('mode') or 'warning'))}`"
+            passed = bool(chk.get("passed", True))
+            cstatus = "\u2705 Pass" if passed else ("\u274c Fail" if chk.get("mode") == "error" else "\u26a0\ufe0f Warn")
+            cdetail = _escape_md_cell(str(chk.get("detail") or "—"))
+            chk_rows.append(f"| {cname} | {cmode} | {cstatus} | {cdetail} |")
+        if len(chk_rows) > 2:
+            sections.append("### Pre-merge checks\n" + "\n".join(chk_rows))
+
+    if linked_issues:
+        iss_rows = ["| Issue | Addressed | Evidence |", "|---|---|---|"]
+        _addr_badge = {"yes": "\u2705 Yes", "partial": "\u26a0\ufe0f Partial", "no": "\u274c No"}
+        for iss in linked_issues:
+            if not isinstance(iss, dict):
+                continue
+            num = iss.get("number")
+            ititle = _escape_md_cell(str(iss.get("title") or f"#{num}"))
+            iurl = str(iss.get("url") or "").strip()
+            label = f"[#{num} {ititle}]({iurl})" if iurl else f"#{num} {ititle}"
+            addr = _addr_badge.get(str(iss.get("addressed") or "partial").lower(), "Partial")
+            ev = _escape_md_cell(str(iss.get("evidence") or "—"))
+            iss_rows.append(f"| {label} | {addr} | {ev} |")
+        if len(iss_rows) > 2:
+            sections.append("### Linked issues assessment\n" + "\n".join(iss_rows))
 
     if applied_learnings:
         mem_lines: list[str] = []
@@ -801,6 +836,8 @@ async def publish_review(
     all_open_findings: Sequence[dict[str, Any]] | None = None,
     persist_comment_ids: bool = True,
     allow_inline: bool = True,
+    pre_merge_checks: Sequence[dict[str, Any]] | None = None,
+    linked_issues: Sequence[dict[str, Any]] | None = None,
     client: Any = None,
 ) -> dict[str, Any]:
     """Publish ONE GitHub PR review with inline comments + ONE upserted sticky summary comment.
@@ -924,6 +961,8 @@ async def publish_review(
             applied_learnings=applied_learnings,
             fallback_findings=fallback_findings,
             cut_notes=cut_notes,
+            pre_merge_checks=pre_merge_checks,
+            linked_issues=linked_issues,
         )
         marker = review_marker(agent_key)
         comments_url = f"{GITHUB_API}/repos/{repo}/issues/{pr_int}/comments"
@@ -1081,6 +1120,104 @@ def _collect_applied_learnings(
                 seen.add(rid)
                 applied.append(rule)
     return applied
+
+
+def save_custom_check_results(
+    repo: str,
+    pr_number: int,
+    head_sha: str,
+    *,
+    checks: Sequence[dict[str, Any]] = (),
+    linked_issues: Sequence[dict[str, Any]] = (),
+) -> dict[str, Any]:
+    """Persist evaluated pre-merge checks & linked-issue assessments for `(repo, pr_number)`."""
+    rec = {
+        "repo": repo,
+        "pr_number": int(pr_number),
+        "head_sha": (head_sha or "").strip(),
+        "checks": [dict(c) for c in checks if isinstance(c, dict)],
+        "linked_issues": [dict(i) for i in linked_issues if isinstance(i, dict)],
+        "updated_at": _now_iso(),
+    }
+    if dm.valid_repo(repo) and int(pr_number) > 0:
+        store.rset_json(dm.custom_checks_key(repo, pr_number), rec, ex=dm.FINDING_TTL_S)
+    return rec
+
+
+def get_custom_check_results(repo: str, pr_number: int) -> dict[str, Any] | None:
+    if not dm.valid_repo(repo) or int(pr_number) <= 0:
+        return None
+    raw = store.rget_json(dm.custom_checks_key(repo, pr_number))
+    return raw if isinstance(raw, dict) else None
+
+
+async def _fetch_linked_issues(
+    client: Any,
+    repo: str,
+    issue_numbers: Sequence[int],
+    github_token: str,
+) -> list[dict[str, Any]]:
+    if not issue_numbers or not github_token:
+        return []
+    headers = {
+        "Authorization": f"Bearer {github_token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    out: list[dict[str, Any]] = []
+    for num in issue_numbers[:5]:
+        try:
+            resp = await client.get(f"{GITHUB_API}/repos/{repo}/issues/{int(num)}", headers=headers)
+            if resp.status_code != 200:
+                continue
+            data = resp.json()
+            if isinstance(data, dict) and not data.get("pull_request"):
+                out.append(data)
+        except Exception:
+            continue
+    return out
+
+
+async def _apply_auto_labels(
+    client: Any,
+    repo: str,
+    pr_number: int,
+    github_token: str,
+    *,
+    walkthrough: dict[str, Any] | None,
+    findings: Sequence[dict[str, Any]],
+) -> list[str]:
+    """Best-effort apply lightweight effort/risk labels when enabled in `.pragent.yaml`."""
+    if not github_token:
+        return []
+    labels: list[str] = []
+    if isinstance(walkthrough, dict) and walkthrough.get("effort"):
+        try:
+            effort = max(1, min(5, int(walkthrough["effort"])))
+            labels.append(f"effort:{effort}")
+        except (TypeError, ValueError):
+            pass
+    if any(str(f.get("category") or "").lower() == "security" for f in findings):
+        labels.append("security")
+    if any(str(f.get("severity") or "").lower() == "critical" for f in findings):
+        labels.append("needs-attention")
+    if not labels:
+        return []
+    try:
+        resp = await client.post(
+            f"{GITHUB_API}/repos/{repo}/issues/{int(pr_number)}/labels",
+            headers={
+                "Authorization": f"Bearer {github_token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            json={"labels": labels},
+        )
+        if resp.status_code in (200, 201):
+            return labels
+    except Exception:
+        pass
+    return []
 
 
 async def _fetch_pr_metadata(
@@ -1422,7 +1559,29 @@ async def run_structured_review(
                 log.warning("review_only: memory retrieval failed (%s)", type(exc).__name__)
                 logs.append(f"review_only: repo memory retrieval skipped ({type(exc).__name__}).")
 
-        # 5. Pass A (Walkthrough) & Pass B (Findings)
+        # 5. Deterministic static/security pre-scan (when configured in agent/repo `tools`)
+        #    + Pass A (Walkthrough) & Pass B (Findings)
+        configured_tools = {
+            str(t).strip().lower() for t in (merged_cfg.get("tools") or []) if str(t).strip()
+        }
+        static_scan_enabled = bool(
+            configured_tools & {"security", "secrets", "static_scanner", "gitleaks", "semgrep"}
+        )
+        tool_findings = (
+            scan_parsed_diff(parsed_diff, path_filters=path_filters) if static_scan_enabled else []
+        )
+        if tool_findings:
+            logs.append(f"review_only: built-in static scanner detected {len(tool_findings)} issue(s).")
+
+        pre_merge_checks_cfg = list(merged_cfg.get("pre_merge_checks") or [])
+        linked_issue_nums = extract_linked_issue_numbers(title, description)
+        linked_issues_raw: list[dict[str, Any]] = []
+        if linked_issue_nums:
+            linked_issues_raw = await _fetch_linked_issues(gh, repo, linked_issue_nums, github_token)
+
+        evaluated_pre_merge: list[dict[str, Any]] = []
+        evaluated_linked_issues: list[dict[str, Any]] = []
+
         try:
             walkthrough = await generate_walkthrough(
                 parsed_diff,
@@ -1448,6 +1607,29 @@ async def run_structured_review(
                 logs=logs,
             )
             logs.append(f"review_only: Pass B emitted {len(raw_findings)} candidate finding(s).")
+
+            if pre_merge_checks_cfg or linked_issues_raw:
+                pm_out = await evaluate_pre_merge_checks(
+                    parsed_diff,
+                    pr_meta,
+                    checks=pre_merge_checks_cfg,
+                    linked_issues=linked_issues_raw,
+                    budgeted_diff=budgeted_raw,
+                    client=llm_client,
+                    llm_call=llm_call,
+                    logs=logs,
+                )
+                evaluated_pre_merge = list(pm_out.get("checks") or [])
+                evaluated_linked_issues = list(pm_out.get("linked_issues") or [])
+                if evaluated_pre_merge:
+                    failed_n = sum(1 for c in evaluated_pre_merge if not c.get("passed", True))
+                    logs.append(
+                        f"review_only: evaluated {len(evaluated_pre_merge)} custom pre-merge check(s) ({failed_n} failed)."
+                    )
+                if evaluated_linked_issues:
+                    logs.append(
+                        f"review_only: assessed {len(evaluated_linked_issues)} linked issue(s)."
+                    )
         except LLMCallError as exc:
             logs.append(f"review_only: {exc}.")
             return _review_result(
@@ -1465,13 +1647,15 @@ async def run_structured_review(
                 last_reviewed_sha=prior_reviewed_sha,
             )
 
+        combined_raw_findings = [*tool_findings, *raw_findings]
+
         # 5b. When reviewing an incremental diff with candidate findings, fetch the full
         #     PR diff so Pass C validates inline anchors against GitHub's PR diff.
         #     If the full PR diff cannot be fetched (or is blank), never send unvalidated
         #     incremental anchors inline — keep them in the sticky summary only.
         anchor_diff: ParsedDiff | None = None
         anchor_diff_unavailable = False
-        if fetched.is_incremental and raw_findings:
+        if fetched.is_incremental and combined_raw_findings:
             if pr_diff_for_anchors is not None:
                 anchor_diff = pr_diff_for_anchors
             else:
@@ -1500,7 +1684,7 @@ async def run_structured_review(
         # 6. Pass C (Deterministic Verifier & Dedupe)
         verify_stats: dict[str, int] = {}
         new_findings = verify_and_filter_findings(
-            raw_findings,
+            combined_raw_findings,
             parsed_diff,
             anchor_diff=anchor_diff,
             profile=merged_cfg["profile"],
@@ -1570,6 +1754,8 @@ async def run_structured_review(
             all_open_findings=all_open_preview,
             persist_comment_ids=False,
             allow_inline=not anchor_diff_unavailable,
+            pre_merge_checks=evaluated_pre_merge,
+            linked_issues=evaluated_linked_issues,
             client=gh,
         )
         if pub["review_posted"]:
@@ -1597,6 +1783,26 @@ async def run_structured_review(
                     logs.append(f"review_only: marked {len(committed)} previous finding(s) outdated.")
             delivered_items = [{**f, "delivered": True} for f in pub["findings"]]
             saved_new_updated = save_pr_findings(repo, pr_number, delivered_items, head_sha=head_sha)
+            if evaluated_pre_merge or evaluated_linked_issues:
+                save_custom_check_results(
+                    repo,
+                    pr_number,
+                    head_sha,
+                    checks=evaluated_pre_merge,
+                    linked_issues=evaluated_linked_issues,
+                )
+            labels_cfg = merged_cfg.get("labels") if isinstance(merged_cfg.get("labels"), dict) else {}
+            if labels_cfg.get("enabled") and labels_cfg.get("auto_apply"):
+                applied_lbls = await _apply_auto_labels(
+                    gh,
+                    repo,
+                    pr_number,
+                    github_token,
+                    walkthrough=walkthrough,
+                    findings=all_open_preview,
+                )
+                if applied_lbls:
+                    logs.append(f"review_only: applied auto-labels {', '.join(applied_lbls)}.")
             if head_sha and findings_reconciled:
                 if set_last_reviewed_sha(repo, pr_number, head_sha, expected_sha=prior_reviewed_sha):
                     final_sha = head_sha

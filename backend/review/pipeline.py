@@ -1124,10 +1124,11 @@ def verify_and_filter_findings(
 
         candidates.append(finding_dict)
 
-    # Highest severity and highest confidence first before batch dedupe & nit cap
+    # Highest severity, richer context-aware LLM/memory findings before standalone tool hits on the same line
     candidates.sort(
         key=lambda f: (
             _SEVERITY_ORDER.get(f["severity"], 9),
+            1 if f.get("source") == "tool" else 0,
             -float(f["confidence"]),
             f["file"],
             int(f["start_line"]),
@@ -1136,11 +1137,17 @@ def verify_and_filter_findings(
 
     verified: list[dict[str, Any]] = []
     seen_batch_fps: set[str] = set()
+    seen_slots: set[tuple[str, int, str]] = set()
     nit_count = 0
 
     for item in candidates:
         fp = item["fingerprint"]
         if fp in seen_batch_fps:
+            counters["dropped_duplicate"] += 1
+            continue
+        # Avoid double-commenting when both LLM and static scanner flag the same (file, line, category)
+        slot = (item["file"], int(item["end_line"]), item["category"])
+        if item.get("source") == "tool" and slot in seen_slots:
             counters["dropped_duplicate"] += 1
             continue
         if item["severity"] == "nit":
@@ -1149,7 +1156,188 @@ def verify_and_filter_findings(
                 continue
             nit_count += 1
         seen_batch_fps.add(fp)
+        seen_slots.add(slot)
         verified.append(item)
 
     counters["kept"] = len(verified)
     return verified
+
+
+# ---------------------------------------------------------------------------
+# Pre-merge custom checks & linked-issue requirements evaluator
+# ---------------------------------------------------------------------------
+
+_LINKED_ISSUE_RE = re.compile(
+    r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d{1,9})\b"
+)
+
+
+def extract_linked_issue_numbers(title: str = "", body: str = "", *, limit: int = 5) -> list[int]:
+    """Extract referenced GitHub issue numbers (`Fixes #123`, `Closes #45`, etc.) from PR metadata."""
+    seen: list[int] = []
+    for text in (title or "", body or ""):
+        for match in _LINKED_ISSUE_RE.finditer(text):
+            try:
+                num = int(match.group(1))
+            except ValueError:
+                continue
+            if num > 0 and num not in seen:
+                seen.append(num)
+                if len(seen) >= limit:
+                    return seen
+    return seen
+
+
+async def evaluate_pre_merge_checks(
+    parsed_diff: ParsedDiff,
+    pr_meta: dict[str, Any],
+    *,
+    checks: Sequence[dict[str, Any]] = (),
+    linked_issues: Sequence[dict[str, Any]] = (),
+    budgeted_diff: str = "",
+    client: Any = None,
+    llm_call: LLMCallable | None = None,
+    logs: list[str] | None = None,
+) -> dict[str, Any]:
+    """Evaluate `.pragent.yaml` custom `pre_merge_checks` and linked GitHub issues against the diff.
+
+    Returns `{"checks": [...], "linked_issues": [...]}` and fails open on LLM/JSON errors.
+    """
+    norm_checks: list[dict[str, str]] = []
+    for raw in checks:
+        if not isinstance(raw, dict):
+            continue
+        name = str(raw.get("name") or "").strip()[:120]
+        instr = str(raw.get("instructions") or name).strip()[:1000]
+        mode = "error" if str(raw.get("mode") or "").strip().lower() == "error" else "warning"
+        if name:
+            norm_checks.append({"name": name, "instructions": instr, "mode": mode})
+
+    norm_issues: list[dict[str, Any]] = []
+    for iss in linked_issues:
+        if not isinstance(iss, dict):
+            continue
+        try:
+            num = int(iss.get("number") or 0)
+        except (TypeError, ValueError):
+            continue
+        if num <= 0:
+            continue
+        norm_issues.append({
+            "number": num,
+            "title": str(iss.get("title") or f"Issue #{num}").strip()[:200],
+            "body": str(iss.get("body") or "").strip()[:800],
+            "url": str(iss.get("html_url") or iss.get("url") or "").strip() or None,
+        })
+
+    if not norm_checks and not norm_issues:
+        return {"checks": [], "linked_issues": []}
+
+    repo = str(pr_meta.get("repo") or "owner/repo")
+    pr_number = int(pr_meta.get("pr_number") or 0)
+    title = str(pr_meta.get("title") or "").strip()
+    description = str(pr_meta.get("body") or pr_meta.get("description") or "").strip()[:1500]
+    diff_snippet = (budgeted_diff or parsed_diff.raw)[:18000]
+
+    prompt_sections: list[str] = [
+        f"PR: {repo} #{pr_number} — {title}",
+        f"Changed files: {', '.join(parsed_diff.paths[:40])}",
+    ]
+    if description:
+        prompt_sections.append(f"PR description:\n{description}")
+    if norm_checks:
+        check_lines = [
+            f"- name={c['name']!r} (mode={c['mode']}): {c['instructions']}"
+            for c in norm_checks
+        ]
+        prompt_sections.append("Custom pre-merge checks to evaluate:\n" + "\n".join(check_lines))
+    if norm_issues:
+        iss_lines = [
+            f"- Issue #{i['number']}: {i['title']}\n  {i['body'] or '(no body)'}"
+            for i in norm_issues
+        ]
+        prompt_sections.append("Linked issues to verify:\n" + "\n".join(iss_lines))
+    prompt_sections.append(f"Diff:\n{diff_snippet}")
+
+    system_msg = (
+        "You are a strict, fair release gate evaluator for a pull request. "
+        "Respond ONLY with valid JSON matching this schema:\n"
+        '{"checks": [{"name": string, "passed": boolean, "detail": string}], '
+        '"linked_issues": [{"number": integer, "addressed": "yes"|"partial"|"no", "evidence": string}]}\n'
+        "Rules:\n"
+        "- Only mark a check `passed: false` when the PR clearly violates the check based on the diff/description.\n"
+        "- Keep `detail` and `evidence` concise (under 160 chars)."
+    )
+    messages = [
+        {"role": "system", "content": system_msg},
+        {"role": "user", "content": "\n\n".join(prompt_sections)},
+    ]
+
+    try:
+        raw = await call_llm(
+            messages,
+            repo=repo,
+            pr_number=pr_number,
+            json_mode=True,
+            client=client,
+            llm_call=llm_call,
+            logs=logs,
+        )
+    except Exception as exc:
+        if logs is not None:
+            logs.append(f"review: pre-merge check evaluation skipped ({type(exc).__name__}).")
+        return {"checks": [], "linked_issues": []}
+
+    extracted = extract_json(raw)
+    if not isinstance(extracted, dict):
+        if logs is not None:
+            logs.append("review: pre-merge check evaluator returned non-JSON; skipping.")
+        return {"checks": [], "linked_issues": []}
+
+    check_meta = {c["name"].lower(): c for c in norm_checks}
+    eval_checks: list[dict[str, Any]] = []
+    seen_checks: set[str] = set()
+    for row in extracted.get("checks") or []:
+        if not isinstance(row, dict):
+            continue
+        rname = str(row.get("name") or "").strip()
+        meta = check_meta.get(rname.lower())
+        if meta is None:
+            continue
+        key = meta["name"].lower()
+        if key in seen_checks:
+            continue
+        seen_checks.add(key)
+        eval_checks.append({
+            "name": meta["name"],
+            "mode": meta["mode"],
+            "passed": bool(row.get("passed", True)),
+            "detail": str(row.get("detail") or "").strip()[:240],
+        })
+
+    issue_meta = {i["number"]: i for i in norm_issues}
+    eval_issues: list[dict[str, Any]] = []
+    seen_issues: set[int] = set()
+    for row in extracted.get("linked_issues") or []:
+        if not isinstance(row, dict):
+            continue
+        try:
+            num = int(row.get("number") or 0)
+        except (TypeError, ValueError):
+            continue
+        meta = issue_meta.get(num)
+        if meta is None or num in seen_issues:
+            continue
+        seen_issues.add(num)
+        addressed = str(row.get("addressed") or "partial").strip().lower()
+        if addressed not in ("yes", "partial", "no"):
+            addressed = "partial"
+        eval_issues.append({
+            "number": num,
+            "title": meta["title"],
+            "url": meta["url"],
+            "addressed": addressed,
+            "evidence": str(row.get("evidence") or "").strip()[:240],
+        })
+
+    return {"checks": eval_checks, "linked_issues": eval_issues}

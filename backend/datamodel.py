@@ -90,6 +90,10 @@ def merge_report_key(repo: str, pr_number: int) -> str:
     return f"merge:{_r(repo)}:{int(pr_number)}"
 
 
+def custom_checks_key(repo: str, pr_number: int) -> str:
+    return f"prchecks:{_r(repo)}:{int(pr_number)}"
+
+
 def activity_key(repo: str, pr_number: int) -> str:
     return f"pract:{_r(repo)}:{int(pr_number)}"
 
