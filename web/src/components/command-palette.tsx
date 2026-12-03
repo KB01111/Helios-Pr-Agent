@@ -1,18 +1,18 @@
 import {
   BookOpen,
-  Bot,
   Brain,
-  FolderGit2,
+  Gear,
+  GitFork,
   GitPullRequest,
-  LayoutDashboard,
+  MagnifyingGlass,
   Monitor,
   Moon,
   PlayCircle,
-  Search,
-  Settings,
-  Sparkles,
+  Robot,
+  Sparkle,
+  SquaresFour,
   Sun,
-} from "lucide-react";
+} from "@phosphor-icons/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { FeaturePreviewBadge, cn } from "@/components/ui";
 import { navigate } from "@/lib/router";
@@ -23,7 +23,7 @@ interface CommandItem {
   label: string;
   hint?: string;
   group: string;
-  icon: typeof Bot;
+  icon: typeof Robot;
   badge?: string;
   action: () => void;
 }
@@ -66,10 +66,10 @@ export function CommandPalette({
         label: "Review a pull request…",
         hint: "Structured review + merge readiness",
         group: "Quick actions",
-        icon: Sparkles,
+        icon: Sparkle,
         action: () => (onClose(), onOpenReviewPr()),
       },
-      { id: "nav-overview", label: "Overview", hint: "Health, analytics & quota", group: "Review", icon: LayoutDashboard, action: go("/") },
+      { id: "nav-overview", label: "Overview", hint: "Health, analytics & quota", group: "Review", icon: SquaresFour, action: go("/") },
       { id: "nav-inbox", label: "PR Inbox", hint: "Merge readiness & findings triage", group: "Review", icon: GitPullRequest, action: go("/inbox") },
       { id: "nav-runs", label: "Review Runs", hint: "Execution logs & approvals", group: "Review", icon: PlayCircle, action: go("/runs") },
       {
@@ -89,9 +89,9 @@ export function CommandPalette({
         icon: Brain,
         action: go("/memory"),
       },
-      { id: "nav-repos", label: "Repositories", hint: "Enable repos & edit .pragent.yaml", group: "Platform", icon: FolderGit2, action: go("/repos") },
-      { id: "nav-agents", label: "Agents", hint: "Profiles, triggers & merge gates", group: "Platform", icon: Bot, action: go("/agents") },
-      { id: "nav-settings", label: "Settings", hint: "AI model, secrets & GitHub App", group: "Platform", icon: Settings, action: go("/settings") },
+      { id: "nav-repos", label: "Repositories", hint: "Enable repos & edit .pragent.yaml", group: "Platform", icon: GitFork, action: go("/repos") },
+      { id: "nav-agents", label: "Agents", hint: "Profiles, triggers & merge gates", group: "Platform", icon: Robot, action: go("/agents") },
+      { id: "nav-settings", label: "Settings", hint: "AI model, secrets & GitHub App", group: "Platform", icon: Gear, action: go("/settings") },
       {
         id: "theme-light",
         label: "Theme: Light",
@@ -187,7 +187,7 @@ export function CommandPalette({
         className="animate-dialog-in surface-elevated-shadow w-full max-w-xl overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground"
       >
         <div className="flex items-center gap-2.5 border-b border-border/80 px-4 py-3">
-          <Search className="size-4 shrink-0 text-primary" />
+          <MagnifyingGlass className="size-4 shrink-0 text-primary" />
           <input
             ref={inputRef}
             value={query}

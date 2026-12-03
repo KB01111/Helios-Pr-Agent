@@ -1,18 +1,18 @@
 import {
-  Bot,
+  ChatText,
   Copy,
-  FolderGit2,
-  MessageSquare,
-  Pencil,
+  GitFork,
+  Lightning,
+  PencilSimple,
   Plus,
+  Robot,
   Shield,
   ShieldCheck,
-  Sparkles,
+  Sparkle,
   Terminal,
-  Trash2,
+  Trash,
   Wrench,
-  Zap,
-} from "lucide-react";
+} from "@phosphor-icons/react";
 import { useMemo, useState } from "react";
 import { PageTitle } from "@/components/page";
 import {
@@ -55,11 +55,11 @@ const BLANK: Agent = {
   autofix: "suggest",
 };
 
-const TEMPLATES: { label: string; desc: string; icon: typeof Bot; tags: string[]; patch: Partial<Agent> }[] = [
+const TEMPLATES: { label: string; desc: string; icon: typeof Robot; tags: string[]; patch: Partial<Agent> }[] = [
   {
     label: "Balanced reviewer",
     desc: "Chill profile, advisory gate ≥85, repo memory + built-in static security scanner.",
-    icon: Sparkles,
+    icon: Sparkle,
     tags: ["chill", "advisory ≥85", "security"],
     patch: { name: "Balanced reviewer", profile: "chill", merge_gate: "advisory", score_threshold: 85, tools: ["security"], memory_enabled: true, chat_enabled: true },
   },
@@ -80,7 +80,7 @@ const TEMPLATES: { label: string; desc: string; icon: typeof Bot; tags: string[]
   {
     label: "On-demand label reviewer",
     desc: "Only reviews PRs tagged with `ai-review` to minimize noise on busy repos.",
-    icon: Zap,
+    icon: Lightning,
     tags: ["label: ai-review", "assertive", "advisory ≥80"],
     patch: { name: "On-demand reviewer", trigger: "on_label", trigger_label: "ai-review", profile: "assertive", merge_gate: "advisory", score_threshold: 80, tools: ["security"] },
   },
@@ -174,7 +174,7 @@ export default function AgentsPage() {
         <Card className="overflow-hidden">
           <Empty
             title="No agents configured yet"
-            icon={<Bot />}
+            icon={<Robot />}
             action={
               <Button onClick={() => setEditing({ ...BLANK, ...TEMPLATES[0].patch })}>
                 <Plus /> Create balanced reviewer
@@ -219,14 +219,14 @@ export default function AgentsPage() {
               label="Active fleet"
               value={stats.total}
               hint="Autonomous review profiles ready on webhooks & manual runs"
-              icon={<Bot />}
+              icon={<Robot />}
               tone="accent"
             />
             <KpiCard
               label="Covered repositories"
               value={stats.coveredRepos}
               hint="Unique repositories targeted across all agents"
-              icon={<FolderGit2 />}
+              icon={<GitFork />}
               tone="info"
             />
             <KpiCard
@@ -246,7 +246,7 @@ export default function AgentsPage() {
                   <div className="flex items-start justify-between gap-3 px-5 pt-5">
                     <div className="flex min-w-0 items-start gap-3">
                       <span className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg border border-primary/25 bg-primary/10 text-primary">
-                        <Bot className="size-4" />
+                        <Robot className="size-4" />
                       </span>
                       <div className="min-w-0">
                         <h2 className="truncate text-[15px] font-semibold tracking-tight text-foreground">{a.name}</h2>
@@ -259,7 +259,7 @@ export default function AgentsPage() {
                     </div>
                     <div className="flex shrink-0 items-center gap-0.5">
                       <Button size="xs" variant="ghost" title="Edit agent" aria-label="Edit" onClick={() => setEditing({ ...BLANK, ...a })}>
-                        <Pencil />
+                        <PencilSimple />
                       </Button>
                       <Button
                         size="xs"
@@ -271,7 +271,7 @@ export default function AgentsPage() {
                         <Copy />
                       </Button>
                       <Button size="xs" variant="ghost" title="Delete agent" aria-label="Delete" onClick={() => setConfirmDelete(a)}>
-                        <Trash2 />
+                        <Trash />
                       </Button>
                     </div>
                   </div>
@@ -304,7 +304,7 @@ export default function AgentsPage() {
                     {a.memory_enabled && <Badge tone="info">memory</Badge>}
                     {a.chat_enabled && (
                       <Badge>
-                        <MessageSquare className="size-3" /> @chat
+                        <ChatText className="size-3" /> @chat
                       </Badge>
                     )}
                     <Badge>autofix: {a.autofix}</Badge>
@@ -662,7 +662,7 @@ function AgentEditor({
                 onChange={(e) => set("path_instructions", a.path_instructions.map((x, j) => (j === i ? { ...x, instructions: e.target.value } : x)))}
               />
               <Button type="button" size="sm" variant="ghost" aria-label="Remove" onClick={() => set("path_instructions", a.path_instructions.filter((_, j) => j !== i))}>
-                <Trash2 />
+                <Trash />
               </Button>
             </div>
           ))}

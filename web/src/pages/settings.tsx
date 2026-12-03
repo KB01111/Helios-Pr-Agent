@@ -1,18 +1,18 @@
 import {
-  AlertTriangle,
-  CheckCircle2,
+  ArrowSquareOut,
+  CheckCircle,
   Cpu,
   Database,
-  ExternalLink,
-  KeyRound,
+  HardDrives,
+  Key,
   Lock,
-  PlugZap,
-  Server,
+  MagicWand,
+  PlugsConnected,
   ShieldCheck,
-  Sparkles,
-  Wand2,
-  Webhook,
-} from "lucide-react";
+  Sparkle,
+  Warning,
+  WebhooksLogo,
+} from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
 import { PageTitle } from "@/components/page";
 import {
@@ -176,7 +176,7 @@ export default function SettingsPage() {
               {providerMeta.label}: {model.trim() || providerMeta.presets[0]?.id || "default"}
             </CodeChip>
             {backendUrl && (
-              <CodeChip icon={<Server />} copyText={backendUrl}>
+              <CodeChip icon={<HardDrives />} copyText={backendUrl}>
                 {backendUrl}
               </CodeChip>
             )}
@@ -186,7 +186,7 @@ export default function SettingsPage() {
 
       {!s.persistent && (
         <div className="flex items-start gap-2.5 rounded-xl border border-warning/35 bg-warning/10 px-4 py-3 text-sm text-warning">
-          <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+          <Warning className="mt-0.5 size-4 shrink-0" />
           <span>The backend has no Redis store, so settings saved here will be lost on restart. Connect Redis on the backend first.</span>
         </div>
       )}
@@ -231,7 +231,7 @@ export default function SettingsPage() {
                 </Select>
                 {!providerKeySet && (
                   <Button type="button" size="sm" variant="subtle" onClick={() => focusSecret(providerMeta.key)}>
-                    <KeyRound /> Set API key
+                    <Key /> Set API key
                   </Button>
                 )}
               </div>
@@ -272,7 +272,7 @@ export default function SettingsPage() {
 
             <div className="flex flex-wrap items-center gap-2 border-t border-border/80 pt-3">
               <Button type="submit" busy={busy === "save"}>
-                <Sparkles /> Save model
+                <Sparkle /> Save model
               </Button>
               {model && (
                 <Button type="button" variant="ghost" onClick={() => setModel("")}>
@@ -285,7 +285,7 @@ export default function SettingsPage() {
 
         {/* 2. Encrypted Secrets Vault */}
         <SectionCard
-          icon={<KeyRound />}
+          icon={<Key />}
           title="Encrypted secrets"
           description="Write-only (Fernet-encrypted in Redis). Click any row to set or update."
           badge={
@@ -307,7 +307,7 @@ export default function SettingsPage() {
                   )}
                 >
                   <div className="flex min-w-0 items-center gap-2.5">
-                    <KeyRound className={cn("size-3.5 shrink-0", v.set ? "text-success" : "text-muted-foreground")} />
+                    <Key className={cn("size-3.5 shrink-0", v.set ? "text-success" : "text-muted-foreground")} />
                     <div className="min-w-0">
                       <p className="truncate text-xs font-medium text-foreground">{SECRET_LABELS[k] ?? k}</p>
                       <p className="truncate font-mono text-[11px] text-muted-foreground">{k}</p>
@@ -408,13 +408,13 @@ export default function SettingsPage() {
                     if (res) void app.reload();
                   }}
                 >
-                  <Sparkles /> Auto-configure
+                  <Sparkle /> Auto-configure
                 </Button>
               )}
               {app.data?.html_url && (
                 <a href={app.data.html_url} target="_blank" rel="noreferrer">
                   <Button size="sm" variant="outline">
-                    Open on GitHub <ExternalLink />
+                    Open on GitHub <ArrowSquareOut />
                   </Button>
                 </a>
               )}
@@ -427,10 +427,10 @@ export default function SettingsPage() {
             ) : app.data?.ok ? (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-success/30 bg-success/10 px-3.5 py-2.5 text-xs text-success">
                 <span className="flex items-center gap-2 font-medium">
-                  <CheckCircle2 className="size-4 shrink-0" /> Healthy webhook delivery
+                  <CheckCircle className="size-4 shrink-0" /> Healthy webhook delivery
                 </span>
                 {app.data.webhook_url && (
-                  <CodeChip copyText={app.data.webhook_url} icon={<Webhook />} className="text-[11px]">
+                  <CodeChip copyText={app.data.webhook_url} icon={<WebhooksLogo />} className="text-[11px]">
                     {app.data.webhook_url}
                   </CodeChip>
                 )}
@@ -439,7 +439,7 @@ export default function SettingsPage() {
               <ul className="space-y-1 rounded-lg border border-warning/30 bg-warning/10 px-3.5 py-2.5 text-xs text-warning">
                 {(app.data?.problems ?? [app.error ?? "unknown"]).map((p) => (
                   <li key={p} className="flex items-start gap-2">
-                    <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                    <Warning className="mt-0.5 size-3.5 shrink-0" />
                     <span>{p}</span>
                   </li>
                 ))}
@@ -488,7 +488,7 @@ export default function SettingsPage() {
                   />
                   {backendUrl && (
                     <Button type="button" variant="outline" size="sm" onClick={() => setHookBase(backendUrl)} title="Use current backend URL">
-                      <Wand2 /> Auto-fill
+                      <MagicWand /> Auto-fill
                     </Button>
                   )}
                 </div>
@@ -516,7 +516,7 @@ export default function SettingsPage() {
           }
           actions={
             <Button size="sm" variant="outline" busy={busy === "test:all"} onClick={testAll}>
-              <PlugZap /> Test all
+              <PlugsConnected /> Test all
             </Button>
           }
           padded={false}
@@ -542,7 +542,7 @@ export default function SettingsPage() {
                       </Badge>
                     )}
                     <Button size="xs" variant="outline" busy={busy === `test:${id}`} onClick={() => testOne(id)}>
-                      <PlugZap /> Test
+                      <PlugsConnected /> Test
                     </Button>
                   </div>
                 </div>

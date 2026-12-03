@@ -1,20 +1,20 @@
 import {
-  AlertTriangle,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  ExternalLink,
-  FileCode2,
+  ArrowSquareOut,
+  ArrowsClockwise,
+  CaretDown,
+  CaretRight,
+  CheckCircle,
+  FileCode,
   GitPullRequest,
-  Link2,
-  RefreshCw,
-  Search,
+  LinkSimple,
+  MagnifyingGlass,
   ShieldCheck,
-  Sparkles,
+  Sparkle,
   User,
+  Warning,
   Wrench,
   X,
-} from "lucide-react";
+} from "@phosphor-icons/react";
 import { useMemo, useState } from "react";
 import { PageTitle } from "@/components/page";
 import { ReviewPrDialog } from "@/components/review-pr-dialog";
@@ -80,7 +80,7 @@ function PatchPreview({ patch }: { patch: string }) {
     <div className="mt-3 overflow-hidden rounded-lg border border-border bg-surface-subtle">
       <div className="flex items-center justify-between border-b border-border/80 bg-card/60 px-3 py-1.5 text-[11px] text-muted-foreground">
         <span className="inline-flex items-center gap-1.5 font-medium text-foreground/85">
-          <FileCode2 className="size-3.5 text-primary" />
+          <FileCode className="size-3.5 text-primary" />
           Suggested fix
         </span>
         <CopyButton text={patch} label="Copy fix" size="xs" variant="ghost" />
@@ -170,10 +170,10 @@ export default function InboxPage() {
         actions={
           <>
             <Button onClick={() => setReviewOpen(true)}>
-              <Sparkles /> Review a PR
+              <Sparkle /> Review a PR
             </Button>
             <Button variant="outline" onClick={q.reload} busy={q.loading}>
-              <RefreshCw /> Refresh
+              <ArrowsClockwise /> Refresh
             </Button>
           </>
         }
@@ -213,7 +213,7 @@ export default function InboxPage() {
           }
         >
           <div className="relative min-w-56 flex-1">
-            <Search className="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground" />
+            <MagnifyingGlass className="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground" />
             <Input
               placeholder="Search by PR title, #number, repo, or author…"
               value={search}
@@ -264,7 +264,7 @@ export default function InboxPage() {
                 </Button>
               ) : (
                 <Button onClick={() => setReviewOpen(true)}>
-                  <Sparkles /> Review an open PR now
+                  <Sparkle /> Review an open PR now
                 </Button>
               )
             }
@@ -314,7 +314,7 @@ function PrRow({ pr, open, onToggle, onChanged }: { pr: InboxPR; open: boolean; 
       >
         <button onClick={onToggle} className="flex min-w-0 flex-1 cursor-pointer items-center gap-3.5 text-left" aria-expanded={open}>
           <span className="flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground">
-            {open ? <ChevronDown className="size-4" /> : <ChevronRight className="size-4" />}
+            {open ? <CaretDown className="size-4" /> : <CaretRight className="size-4" />}
           </span>
           <ScoreRing score={pr.score} size={42} stroke={3.5} />
           <span className="min-w-0 flex-1">
@@ -354,7 +354,7 @@ function PrRow({ pr, open, onToggle, onChanged }: { pr: InboxPR; open: boolean; 
             busy={busy === "review"}
             onClick={async () => (await run("review", () => api.review(pr.repo, pr.pr_number, false), "Review finished")) && onChanged()}
           >
-            <Sparkles /> Review
+            <Sparkle /> Review
           </Button>
           <Button
             size="sm"
@@ -364,11 +364,11 @@ function PrRow({ pr, open, onToggle, onChanged }: { pr: InboxPR; open: boolean; 
             busy={busy === "recompute"}
             onClick={async () => (await run("recompute", () => api.recompute(pr.repo, pr.pr_number), "Readiness updated")) && onChanged()}
           >
-            <RefreshCw />
+            <ArrowsClockwise />
           </Button>
           <a href={pr.url} target="_blank" rel="noreferrer" aria-label="Open on GitHub">
             <Button size="sm" variant="ghost">
-              <ExternalLink />
+              <ArrowSquareOut />
             </Button>
           </a>
         </div>
@@ -434,7 +434,7 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
             }
           }}
         >
-          <Sparkles /> Full re-review
+          <Sparkle /> Full re-review
         </Button>
       </div>
 
@@ -449,9 +449,9 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
                 {report.items.map((it) => (
                   <li key={it.code + it.text} className={cn("flex items-start gap-2.5", it.done && "text-muted-foreground line-through")}>
                     {it.done ? (
-                      <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-success" />
+                      <CheckCircle className="mt-0.5 size-4 shrink-0 text-success" />
                     ) : (
-                      <AlertTriangle
+                      <Warning
                         className={cn(
                           "mt-0.5 size-4 shrink-0",
                           it.kind === "blocker" ? "text-destructive" : it.kind === "should_fix" ? "text-warning" : "text-muted-foreground",
@@ -478,7 +478,7 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
               </ul>
             ) : (
               <div className="flex items-center gap-2 rounded-lg border border-success/25 bg-success/[0.06] px-3 py-2.5 text-xs font-medium text-success">
-                <CheckCircle2 className="size-4 shrink-0" />
+                <CheckCircle className="size-4 shrink-0" />
                 All pre-merge checks passed — no blockers detected.
               </div>
             )}
@@ -509,7 +509,7 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
           {linked_issues.length > 0 && (
             <div className="surface-panel rounded-xl border border-border bg-card p-4">
               <h3 className="mb-2.5 flex items-center gap-1.5 text-sm font-semibold tracking-tight text-foreground">
-                <Link2 className="size-4 text-info" /> Linked issues
+                <LinkSimple className="size-4 text-info" /> Linked issues
               </h3>
               <ul className="space-y-2 text-xs">
                 {linked_issues.map((iss) => (
@@ -590,7 +590,7 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
                         className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border/80 bg-surface-subtle px-2 py-0.5 font-mono text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
                       >
                         <span className="truncate">{location}</span>
-                        <ExternalLink className="size-3 shrink-0" />
+                        <ArrowSquareOut className="size-3 shrink-0" />
                       </a>
                     ) : (
                       <CodeChip copyText={location}>{location}</CodeChip>

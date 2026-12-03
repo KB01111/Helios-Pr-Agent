@@ -1,30 +1,30 @@
 import {
-  Activity,
-  AlertTriangle,
   Archive,
   BookOpen,
   Brain,
-  Building2,
+  Buildings,
   Check,
-  CheckCheck,
+  Checks,
   Clock,
-  Download,
-  FileSearch,
-  FlaskConical,
-  FolderTree,
+  DownloadSimple,
+  FileMagnifyingGlass,
+  Flask,
   Gauge,
   GitMerge,
-  Layers,
   List,
-  Pencil,
+  MagnifyingGlass,
+  PencilSimple,
   Plus,
-  Search,
-  ShieldAlert,
+  Pulse,
   ShieldCheck,
-  Sparkles,
-  Trash2,
-  Upload,
-} from "lucide-react";
+  ShieldWarning,
+  Sparkle,
+  Stack,
+  Trash,
+  TreeStructure,
+  UploadSimple,
+  Warning,
+} from "@phosphor-icons/react";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { PageTitle } from "@/components/page";
 import {
@@ -278,7 +278,7 @@ export default function MemoryPage() {
               onChange={setScope}
               items={[
                 { value: "repo", label: "Repository memory", icon: <Brain /> },
-                { value: "org", label: "Org-wide shared memory", icon: <Building2 /> },
+                { value: "org", label: "Org-wide shared memory", icon: <Buildings /> },
               ]}
             />
             {scope === "org" && <FeaturePreviewBadge label="Org inheritance · Preview" />}
@@ -309,7 +309,7 @@ function OrgSharedMemoryPreview({ currentRepo, onSwitchToRepo }: { currentRepo: 
       <Card className="flex flex-wrap items-center justify-between gap-4 border-primary/25 p-5">
         <div className="flex min-w-0 items-start gap-3">
           <div className="flex size-10 shrink-0 items-center justify-center rounded-xl border border-primary/25 bg-primary/10 text-primary">
-            <Building2 className="size-5" />
+            <Buildings className="size-5" />
           </div>
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
@@ -604,7 +604,7 @@ function RepoMemory({ repo }: { repo: string }) {
           label="Pending approvals"
           value={counts.pending}
           hint={counts.pending > 0 ? "Click to review & approve" : "Queue is clear"}
-          icon={<CheckCheck />}
+          icon={<Checks />}
           tone={counts.pending > 0 ? "warning" : "success"}
           delta={counts.pending > 0 ? { label: "Needs triage", tone: "warning" } : undefined}
           onClick={() => {
@@ -631,7 +631,7 @@ function RepoMemory({ repo }: { repo: string }) {
               ? `${analytics.findings.by_source.memory ?? 0} memory findings · ${analytics.findings.total} total`
               : "Populates after PR reviews"
           }
-          icon={<Activity />}
+          icon={<Pulse />}
           tone="success"
         />
         <KpiCard
@@ -655,8 +655,8 @@ function RepoMemory({ repo }: { repo: string }) {
           onChange={setMode}
           items={[
             { value: "rules", label: "Rules & learnings", count: items.length, icon: <Brain /> },
-            { value: "recall", label: "Test recall", icon: <FlaskConical /> },
-            { value: "hygiene", label: "Hygiene & conflicts", icon: <ShieldAlert /> },
+            { value: "recall", label: "Test recall", icon: <Flask /> },
+            { value: "hygiene", label: "Hygiene & conflicts", icon: <ShieldWarning /> },
           ]}
         />
         <div className="flex flex-wrap items-center gap-1.5">
@@ -666,16 +666,16 @@ function RepoMemory({ repo }: { repo: string }) {
             busy={busy === "boot"}
             onClick={() => act("boot", () => api.bootstrapMemory(repo), "Bootstrapped rules from repo docs")}
           >
-            <Sparkles /> Bootstrap docs
+            <Sparkle /> Bootstrap docs
           </Button>
           <Button size="sm" variant="ghost" busy={busy === "md"} onClick={openMd}>
-            <Download /> memory.md
+            <DownloadSimple /> memory.md
           </Button>
           <Button size="sm" variant="ghost" onClick={exportJson} title="Export JSON">
             Export
           </Button>
           <Button size="sm" variant="ghost" onClick={() => setImportOpen(true)} title="Import JSON">
-            <Upload /> Import
+            <UploadSimple /> Import
           </Button>
         </div>
       </div>
@@ -698,7 +698,7 @@ function RepoMemory({ repo }: { repo: string }) {
                   onChange={setViewLayout}
                   items={[
                     { value: "list", label: "List", icon: <List /> },
-                    { value: "grouped", label: "By scope", icon: <FolderTree /> },
+                    { value: "grouped", label: "By scope", icon: <TreeStructure /> },
                   ]}
                 />
               }
@@ -718,14 +718,14 @@ function RepoMemory({ repo }: { repo: string }) {
                 />
                 {show === "pending" && pendingItems.length > 1 && (
                   <Button size="xs" busy={busy === "approve-all"} onClick={() => approveAllPending(pendingItems)}>
-                    <CheckCheck /> Approve all ({pendingItems.length})
+                    <Checks /> Approve all ({pendingItems.length})
                   </Button>
                 )}
               </div>
 
               <FilterBar className="border-0 bg-transparent p-0">
                 <div className="relative min-w-48 flex-1">
-                  <Search className="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground" />
+                  <MagnifyingGlass className="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground" />
                   <Input
                     value={search}
                     onChange={(e) => setSearch(e.target.value)}
@@ -788,7 +788,7 @@ function RepoMemory({ repo }: { repo: string }) {
                         </Button>
                       )}
                       <Button size="xs" variant="destructive" onClick={() => setConfirmBulkDelete(true)}>
-                        <Trash2 /> Delete ({selectedVisible.length})
+                        <Trash /> Delete ({selectedVisible.length})
                       </Button>
                       <Button size="xs" variant="ghost" onClick={() => setSelectedIds([])}>
                         Clear
@@ -830,7 +830,7 @@ function RepoMemory({ repo }: { repo: string }) {
                   <div key={groupGlob}>
                     <div className="flex items-center justify-between gap-2 bg-surface-subtle/45 px-4 py-2 text-xs">
                       <div className="flex items-center gap-2">
-                        <FolderTree className="size-3.5 text-muted-foreground" />
+                        <TreeStructure className="size-3.5 text-muted-foreground" />
                         <CodeChip tone={groupGlob === "**" ? "neutral" : "info"}>{groupGlob}</CodeChip>
                         <span className="text-muted-foreground">{groupGlob === "**" ? "Repository-wide" : "Scoped rules"}</span>
                       </div>
@@ -1007,7 +1007,7 @@ function RepoMemory({ repo }: { repo: string }) {
               Cancel
             </Button>
             <Button type="submit" disabled={!importJson.trim()} busy={busy === "import"}>
-              <Upload /> Import entries
+              <UploadSimple /> Import entries
             </Button>
           </div>
         </form>
@@ -1031,7 +1031,7 @@ function RepoMemory({ repo }: { repo: string }) {
                 if (mdPreview !== null) downloadFile(mdPreview, `${repo.replace("/", "-")}-memory.md`, "text/markdown");
               }}
             >
-              <Download /> Download .md
+              <DownloadSimple /> Download .md
             </Button>
           </div>
         </div>
@@ -1112,10 +1112,10 @@ function MemoryRow({
           </Button>
         )}
         <Button size="xs" variant="ghost" aria-label="Test in recall simulator" title="Test in Recall Simulator" onClick={onTestRecall}>
-          <FlaskConical />
+          <Flask />
         </Button>
         <Button size="xs" variant="ghost" aria-label="Edit" title="Edit entry" onClick={onEdit}>
-          <Pencil />
+          <PencilSimple />
         </Button>
         {m.status !== "archived" ? (
           <Button size="xs" variant="ghost" aria-label="Archive" title="Archive" busy={busy === `ar:${m.id}`} onClick={onArchive}>
@@ -1127,7 +1127,7 @@ function MemoryRow({
           </Button>
         )}
         <Button size="xs" variant="ghost" aria-label="Delete" title="Delete" onClick={onDelete}>
-          <Trash2 />
+          <Trash />
         </Button>
       </div>
     </li>
@@ -1223,7 +1223,7 @@ function RecallSimulator({
       <SectionCard
         title="Recall Simulator"
         description="Test which live repo memory rules fire for a modified file path or diff excerpt."
-        icon={<FlaskConical />}
+        icon={<Flask />}
         badge={<FeaturePreviewBadge label="Semantic · Preview" tone="info" />}
       >
         <div className="grid gap-4">
@@ -1277,7 +1277,7 @@ function RecallSimulator({
             ? `${matches.length} of ${candidates.length} candidate rule${candidates.length === 1 ? "" : "s"} would inject into the reviewer prompt.`
             : "Enter a file path or paste a diff snippet on the left to simulate recall."
         }
-        icon={<FileSearch />}
+        icon={<FileMagnifyingGlass />}
         badge={
           (effectivePath || snippetTokens.length > 0) && (
             <StatusPill tone={matches.length > 0 ? "success" : "neutral"}>
@@ -1288,12 +1288,12 @@ function RecallSimulator({
         padded={false}
       >
         {!effectivePath && !snippetTokens.length ? (
-          <Empty title="Ready to test rule recall" icon={<FlaskConical />}>
+          <Empty title="Ready to test rule recall" icon={<Flask />}>
             Pick one of the sample file paths on the left or type any path from <span className="font-mono">{repo}</span> to preview exactly which
             conventions, facts, and blocking checks fire during a PR review.
           </Empty>
         ) : matches.length === 0 ? (
-          <Empty title="No memory rules matched this input" icon={<FileSearch />}>
+          <Empty title="No memory rules matched this input" icon={<FileMagnifyingGlass />}>
             No active{includePending ? " or pending" : ""} rules matched <code>{effectivePath || "your snippet"}</code>. Add a path-scoped rule in the
             Rules tab if you want PR Agent to enforce conventions here.
           </Empty>
@@ -1306,7 +1306,7 @@ function RecallSimulator({
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <p className="max-w-3xl text-sm leading-relaxed text-foreground">{entry.text}</p>
                     <Button size="xs" variant="ghost" onClick={() => onEdit(entry)} title="Edit rule">
-                      <Pencil /> Edit
+                      <PencilSimple /> Edit
                     </Button>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 text-xs">
@@ -1401,13 +1401,13 @@ function HygieneRadar({
             liveCount: `${duplicatePairs.length} candidate pair${duplicatePairs.length === 1 ? "" : "s"} detected locally`,
           },
           {
-            icon: AlertTriangle,
+            icon: Warning,
             title: "Contradiction detection",
             detail: "Flag mutually conflicting path conventions before they cause noisy or oscillating review comments.",
             liveCount: "LLM contradiction pass coming soon",
           },
           {
-            icon: Layers,
+            icon: Stack,
             title: "Stale learning decay",
             detail: "Gradually lower confidence on zero-hit rules whose target paths have been refactored or removed.",
             liveCount: `${staleZeroHitEntries.length} zero-hit rule${staleZeroHitEntries.length === 1 ? "" : "s"} > 14d old`,
@@ -1474,7 +1474,7 @@ function HygieneRadar({
         <SectionCard
           title="Low-confidence & stale candidates"
           description="Entries scoring below 60% confidence or with zero hits after 14 days."
-          icon={<ShieldAlert />}
+          icon={<ShieldWarning />}
           badge={<Badge tone={pruningCandidates.length ? "info" : "success"}>{pruningCandidates.length}</Badge>}
         >
           {pruningCandidates.length ? (
@@ -1497,13 +1497,13 @@ function HygieneRadar({
                     </div>
                     <div className="flex shrink-0 gap-1">
                       <Button size="xs" variant="ghost" aria-label="Edit" onClick={() => onEdit(m)}>
-                        <Pencil />
+                        <PencilSimple />
                       </Button>
                       <Button size="xs" variant="ghost" aria-label="Archive" busy={busy === `ar:${m.id}`} onClick={() => onArchive(m)}>
                         <Archive />
                       </Button>
                       <Button size="xs" variant="ghost" aria-label="Delete" onClick={() => onDelete(m)}>
-                        <Trash2 />
+                        <Trash />
                       </Button>
                     </div>
                   </li>

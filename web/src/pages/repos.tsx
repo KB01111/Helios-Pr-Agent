@@ -1,22 +1,22 @@
 import {
-  AlertTriangle,
+  ArrowSquareOut,
+  ArrowsClockwise,
   BookOpen,
-  Bot,
   Brain,
-  CheckCircle2,
-  ExternalLink,
-  FileCog,
-  FolderGit2,
+  CheckCircle,
+  FileCode,
   GitBranch,
+  GitFork,
   GitPullRequest,
   Lock,
+  MagnifyingGlass,
   Plus,
-  RefreshCw,
-  Search,
+  Robot,
   ShieldCheck,
-  Sparkles,
-  Trash2,
-} from "lucide-react";
+  Sparkle,
+  Trash,
+  Warning,
+} from "@phosphor-icons/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { PageTitle } from "@/components/page";
 import {
@@ -268,16 +268,16 @@ export default function ReposPage() {
           <>
             {app.configured && app.problems.length > 0 && (
               <Button variant="outline" busy={busy === "auto-setup"} onClick={() => void runAutoConfigure(false)}>
-                <Sparkles /> Auto-configure
+                <Sparkle /> Auto-configure
               </Button>
             )}
             <Button variant="outline" onClick={q.reload} busy={q.loading}>
-              <RefreshCw /> Refresh
+              <ArrowsClockwise /> Refresh
             </Button>
             {app.install_url ? (
               <a href={app.install_url} target="_blank" rel="noreferrer">
                 <Button>
-                  <Plus /> Install on GitHub <ExternalLink />
+                  <Plus /> Install on GitHub <ArrowSquareOut />
                 </Button>
               </a>
             ) : (
@@ -291,7 +291,7 @@ export default function ReposPage() {
         <Card className="border-success/35 bg-success/8 p-4 text-sm">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="flex items-start gap-2.5">
-              <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-success" />
+              <CheckCircle className="mt-0.5 size-4 shrink-0 text-success" />
               <div>
                 <div className="flex flex-wrap items-center gap-2">
                   <p className="font-semibold text-foreground">GitHub App connected & configured</p>
@@ -316,7 +316,7 @@ export default function ReposPage() {
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-start gap-3">
               <div className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg border border-primary/25 bg-primary/10 text-primary">
-                <Sparkles className="size-4" />
+                <Sparkle className="size-4" />
               </div>
               <div className="min-w-0">
                 <p className="text-sm font-semibold text-foreground">Connect GitHub App in 1 click</p>
@@ -339,7 +339,7 @@ export default function ReposPage() {
         <div className="grid gap-2">
           {app.problems.map((p) => (
             <div key={p} className="flex items-center gap-2.5 rounded-xl border border-warning/30 bg-warning/10 px-4 py-2.5 text-sm text-warning">
-              <AlertTriangle className="size-4 shrink-0" />
+              <Warning className="size-4 shrink-0" />
               <span>{p}</span>
             </div>
           ))}
@@ -351,7 +351,7 @@ export default function ReposPage() {
           label="Active repositories"
           value={enabledCount}
           hint={rows.length ? `${rows.length - enabledCount} disabled of ${rows.length} discovered` : "No repositories discovered yet"}
-          icon={<FolderGit2 />}
+          icon={<GitFork />}
           tone={enabledCount > 0 ? "success" : "neutral"}
         />
         <KpiCard
@@ -366,7 +366,7 @@ export default function ReposPage() {
           label="Review agents"
           value={agents.length}
           hint={agents.length ? "Click to manage review profiles & merge gates" : "Default reviewer created on first enable"}
-          icon={<Bot />}
+          icon={<Robot />}
           tone="accent"
           onClick={() => navigate("/agents")}
         />
@@ -403,7 +403,7 @@ export default function ReposPage() {
         }
       >
         <div className="relative min-w-56 flex-1">
-          <Search className="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground" />
+          <MagnifyingGlass className="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground" />
           <Input placeholder="Search repositories…" value={filter} onChange={(e) => setFilter(e.target.value)} className="h-9 bg-card pl-9" />
         </div>
         <Tabs
@@ -421,7 +421,7 @@ export default function ReposPage() {
         {visible.length === 0 ? (
           <Empty
             title={rows.length ? "No repositories match" : "No repositories yet"}
-            icon={<FolderGit2 />}
+            icon={<GitFork />}
             action={
               rows.length ? (
                 <Button
@@ -541,7 +541,7 @@ export default function ReposPage() {
                             aria-label={`Config for ${r.name}`}
                             onClick={() => setConfigFor(r.name)}
                           >
-                            <FileCog /> Config
+                            <FileCode /> Config
                           </Button>
                           <span className="mx-1 hidden h-4 w-px bg-border/80 sm:inline-block" />
                           {isEnabled ? (
@@ -766,7 +766,7 @@ function RepoConfigDialog({ repo, branch, onClose }: { repo: string | null; bran
                       aria-label="Remove check"
                       onClick={() => setDraft((d) => ({ ...d, pre_merge_checks: d.pre_merge_checks.filter((_, j) => j !== idx) }))}
                     >
-                      <Trash2 />
+                      <Trash />
                     </Button>
                   </div>
                 ))}
@@ -779,7 +779,7 @@ function RepoConfigDialog({ repo, branch, onClose }: { repo: string | null; bran
                     <CopyButton text={yaml} label="Copy YAML" size="xs" />
                     <a href={createUrl} target="_blank" rel="noreferrer">
                       <Button size="xs">
-                        Commit on GitHub <ExternalLink />
+                        Commit on GitHub <ArrowSquareOut />
                       </Button>
                     </a>
                   </div>

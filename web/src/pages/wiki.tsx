@@ -1,34 +1,34 @@
 import {
-  AlertTriangle,
+  ArrowSquareOut,
   ArrowUpRight,
-  BookMarked,
+  ArrowsClockwise,
+  BookBookmark,
   BookOpen,
-  Boxes,
-  CheckCircle2,
-  ChevronRight,
+  CaretDoubleLeft,
+  CaretDoubleRight,
+  CaretRight,
+  ChatText,
+  CheckCircle,
   Clock,
-  Download,
-  ExternalLink,
-  FileCode2,
+  ClockCounterClockwise,
+  Cube,
+  DownloadSimple,
+  Faders,
+  FileCode,
   FileText,
-  FolderGit2,
   GitBranch,
+  GitFork,
   GitPullRequest,
-  History,
-  Layers,
-  MessageSquareText,
-  Network,
-  PanelRightClose,
-  PanelRightOpen,
-  RefreshCw,
-  Search,
-  Send,
-  Settings2,
-  ShieldAlert,
+  Graph,
+  MagnifyingGlass,
+  PaperPlaneTilt,
   ShieldCheck,
+  ShieldWarning,
   SlidersHorizontal,
-  Sparkles,
-} from "lucide-react";
+  Sparkle,
+  Stack,
+  Warning,
+} from "@phosphor-icons/react";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { PageTitle } from "@/components/page";
 import {
@@ -98,7 +98,7 @@ const WIKI_SECTIONS: WikiSectionMeta[] = [
     title: "Architecture & module map",
     shortTitle: "Architecture map",
     description: "Interactive module graph derived from repository scopes, conventions, and system layers.",
-    icon: Network,
+    icon: Graph,
     previewBadge: "Preview",
   },
   {
@@ -107,7 +107,7 @@ const WIKI_SECTIONS: WikiSectionMeta[] = [
     title: "Conventions & discovered facts",
     shortTitle: "Conventions & facts",
     description: "Verified repository facts and coding conventions grouped by file scope.",
-    icon: BookMarked,
+    icon: BookBookmark,
   },
   {
     id: "policy",
@@ -123,7 +123,7 @@ const WIKI_SECTIONS: WikiSectionMeta[] = [
     title: "Incidents & gotchas",
     shortTitle: "Incidents & gotchas",
     description: "Recorded production gotchas alongside recurring review finding hotspots.",
-    icon: ShieldAlert,
+    icon: ShieldWarning,
   },
   {
     id: "changelog",
@@ -131,7 +131,7 @@ const WIKI_SECTIONS: WikiSectionMeta[] = [
     title: "PR changelog & auto-sync trail",
     shortTitle: "PR changelog",
     description: "Pull request stream paired with upcoming automated wiki section sync tracking.",
-    icon: History,
+    icon: ClockCounterClockwise,
     previewBadge: "Preview",
   },
   {
@@ -140,7 +140,7 @@ const WIKI_SECTIONS: WikiSectionMeta[] = [
     title: "Raw memory.md source",
     shortTitle: "memory.md source",
     description: "Portable Markdown export ready to commit to .pr-agent/memory.md.",
-    icon: FileCode2,
+    icon: FileCode,
   },
 ];
 
@@ -655,7 +655,7 @@ export default function WikiPage() {
             action={
               <>
                 <Button onClick={() => navigate("/repos")}>
-                  <FolderGit2 /> Open Repositories
+                  <GitFork /> Open Repositories
                 </Button>
                 <Button variant="outline" onClick={() => navigate("/settings")}>
                   Configure GitHub App
@@ -884,10 +884,10 @@ function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | nul
           ))}
         </Select>
         <Button size="sm" variant="primary" busy={busy === "sync"} onClick={syncRepoFacts}>
-          <RefreshCw /> Sync facts
+          <ArrowsClockwise /> Sync facts
         </Button>
         <Button size="sm" variant="outline" onClick={() => setRightRailOpen((v) => !v)}>
-          <MessageSquareText /> Ask Wiki
+          <ChatText /> Ask Wiki
         </Button>
       </div>
 
@@ -923,7 +923,7 @@ function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | nul
 
             <div className="mt-3 flex items-center gap-1.5">
               <Button size="xs" variant="primary" className="flex-1" busy={busy === "sync"} onClick={syncRepoFacts}>
-                <RefreshCw /> Sync repo facts
+                <ArrowsClockwise /> Sync repo facts
               </Button>
               <Button
                 size="xs"
@@ -932,7 +932,7 @@ function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | nul
                 title="Auto-maintenance settings"
                 onClick={() => setSettingsOpen(true)}
               >
-                <Settings2 />
+                <Faders />
               </Button>
             </div>
           </Card>
@@ -941,7 +941,7 @@ function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | nul
           <Card className="overflow-hidden">
             <div className="border-b border-border/80 p-2.5">
               <div className="relative">
-                <Search className="pointer-events-none absolute top-2.5 left-2.5 size-3.5 text-muted-foreground" />
+                <MagnifyingGlass className="pointer-events-none absolute top-2.5 left-2.5 size-3.5 text-muted-foreground" />
                 <Input
                   value={treeSearch}
                   onChange={(e) => setTreeSearch(e.target.value)}
@@ -1024,9 +1024,9 @@ function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | nul
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/80 bg-surface-subtle/55 px-5 py-3">
               <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
                 <span className="font-mono font-medium text-foreground">{repo}</span>
-                <ChevronRight className="size-3.5 shrink-0 opacity-60" />
+                <CaretRight className="size-3.5 shrink-0 opacity-60" />
                 <span>{currentMeta.group}</span>
-                <ChevronRight className="size-3.5 shrink-0 opacity-60" />
+                <CaretRight className="size-3.5 shrink-0 opacity-60" />
                 <span className="font-medium text-foreground">{currentMeta.title}</span>
               </div>
 
@@ -1040,7 +1040,7 @@ function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | nul
                   onClick={() => setRightRailOpen((v) => !v)}
                   title={rightRailOpen ? "Hide outline & assistant" : "Show outline & assistant"}
                 >
-                  {rightRailOpen ? <PanelRightClose /> : <PanelRightOpen />}
+                  {rightRailOpen ? <CaretDoubleRight /> : <CaretDoubleLeft />}
                   <span className="hidden sm:inline">{rightRailOpen ? "Hide rail" : "Ask Wiki"}</span>
                 </Button>
               </div>
@@ -1057,7 +1057,7 @@ function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | nul
                 </div>
 
                 <Button size="sm" variant="outline" busy={busy === "sync"} onClick={syncRepoFacts} className="hidden lg:inline-flex">
-                  <RefreshCw /> Sync repo facts
+                  <ArrowsClockwise /> Sync repo facts
                 </Button>
               </div>
 
@@ -1090,12 +1090,12 @@ function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | nul
               <SectionCard
                 title="Repository profile"
                 description="Live repository metadata, detected runtime stack, and knowledge coverage."
-                icon={<FolderGit2 />}
+                icon={<GitFork />}
                 actions={
                   appRepo?.html_url && (
                     <a href={appRepo.html_url} target="_blank" rel="noreferrer">
                       <Button size="xs" variant="outline">
-                        Open on GitHub <ExternalLink />
+                        Open on GitHub <ArrowSquareOut />
                       </Button>
                     </a>
                   )
@@ -1135,7 +1135,7 @@ function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | nul
                     <h3 className="text-xs font-semibold text-foreground">Detected languages & frameworks</h3>
                     {!languages.length && !frameworks.length && (
                       <Button size="xs" variant="subtle" busy={busy === "sync"} onClick={syncRepoFacts}>
-                        <Sparkles /> Detect stack now
+                        <Sparkle /> Detect stack now
                       </Button>
                     )}
                   </div>
@@ -1209,7 +1209,7 @@ function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | nul
                 <SectionCard
                   title="Knowledge inventory"
                   description="Distribution of live facts powering this wiki."
-                  icon={<Layers />}
+                  icon={<Stack />}
                   actions={
                     <Button size="xs" variant="ghost" onClick={() => setSection("conventions")}>
                       Browse all
@@ -1280,7 +1280,7 @@ function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | nul
                           </div>
                           <a href={pr.url} target="_blank" rel="noreferrer" aria-label={`Open PR #${pr.number} on GitHub`}>
                             <Button size="xs" variant="ghost">
-                              <ExternalLink />
+                              <ArrowSquareOut />
                             </Button>
                           </a>
                         </li>
@@ -1306,7 +1306,7 @@ function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | nul
                     ? "Preview architectural blueprint — add path-scoped rules or sync repo facts to map real repository modules."
                     : `Interactive dependency topology derived from ${moduleGraph.nodes.length - 1} real path scopes in ${repo}.`
                 }
-                icon={<Network />}
+                icon={<Graph />}
                 badge={moduleGraph.isPreview ? <FeaturePreviewBadge label="Preview blueprint" /> : <Badge tone="success">Live scopes</Badge>}
                 actions={
                   <SegmentedControl
@@ -1486,7 +1486,7 @@ function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | nul
                 <SectionCard
                   title={`Module: ${selectedModule.label}`}
                   description={selectedModule.role}
-                  icon={<Boxes />}
+                  icon={<Cube />}
                   badge={selectedModule.isPreview ? <FeaturePreviewBadge label="Preview layer" tone="info" /> : <CodeChip>{selectedModule.glob}</CodeChip>}
                   actions={
                     <Button size="xs" variant="outline" onClick={() => navigate(`/memory?repo=${encodeURIComponent(repo)}`)}>
@@ -1528,10 +1528,10 @@ function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | nul
                     ) : (
                       <Empty
                         title={`No scoped rules linked to ${selectedModule.label} yet`}
-                        icon={<Boxes />}
+                        icon={<Cube />}
                         action={
                           <Button size="sm" variant="outline" busy={busy === "sync"} onClick={syncRepoFacts}>
-                            <RefreshCw /> Sync repo facts
+                            <ArrowsClockwise /> Sync repo facts
                           </Button>
                         }
                       >
@@ -1587,7 +1587,7 @@ function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | nul
             <SectionCard
               title=".pr-agent/memory.md"
               description="Live Markdown rendering of this repository's approved knowledge base."
-              icon={<FileCode2 />}
+              icon={<FileCode />}
               actions={
                 bundle.markdown !== null && (
                   <>
@@ -1597,7 +1597,7 @@ function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | nul
                       variant="outline"
                       onClick={() => downloadText(bundle.markdown ?? "", `${repo.replace("/", "-")}-memory.md`, "text/markdown")}
                     >
-                      <Download /> Download .md
+                      <DownloadSimple /> Download .md
                     </Button>
                   </>
                 )
@@ -1622,7 +1622,7 @@ function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | nul
                     icon={<FileText />}
                     action={
                       <Button size="sm" busy={busy === "sync"} onClick={syncRepoFacts}>
-                        <RefreshCw /> Sync repo facts
+                        <ArrowsClockwise /> Sync repo facts
                       </Button>
                     }
                   >
@@ -1671,7 +1671,7 @@ function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | nul
             <Card className="overflow-hidden">
               <div className="flex items-start justify-between gap-2 border-b border-border/80 bg-surface-subtle/60 px-4 py-3">
                 <div className="flex items-center gap-2">
-                  <MessageSquareText className="size-4 text-primary" />
+                  <ChatText className="size-4 text-primary" />
                   <h3 className="text-xs font-semibold text-foreground">Ask Repo Wiki</h3>
                 </div>
                 <FeaturePreviewBadge label="Preview" />
@@ -1712,7 +1712,7 @@ function WikiWorkspace({ repo, appRepo }: { repo: string; appRepo: AppRepo | nul
                     className="h-8 text-xs"
                   />
                   <Button type="submit" size="sm" disabled={!qaInput.trim()} aria-label="Send question">
-                    <Send />
+                    <PaperPlaneTilt />
                   </Button>
                 </form>
 
@@ -1909,7 +1909,7 @@ function ConventionsSection({
             <SectionCard
               key={scope}
               title={scope === "**" ? "Repository-wide conventions" : `Scope: ${scope}`}
-              icon={<BookMarked />}
+              icon={<BookBookmark />}
               badge={<Badge tone="neutral">{entries.length} entr{entries.length === 1 ? "y" : "ies"}</Badge>}
               padded={false}
             >
@@ -1947,11 +1947,11 @@ function ConventionsSection({
           <Card>
             <Empty
               title="No conventions or facts discovered yet"
-              icon={<BookMarked />}
+              icon={<BookBookmark />}
               action={
                 <>
                   <Button size="sm" busy={busySync} onClick={onSync}>
-                    <RefreshCw /> Sync repo facts
+                    <ArrowsClockwise /> Sync repo facts
                   </Button>
                   <Button size="sm" variant="outline" onClick={() => navigate(`/memory?repo=${encodeURIComponent(repo)}`)}>
                     Add rule manually
@@ -2026,7 +2026,7 @@ function PolicySection({
             />
             <a href={githubEditUrl} target="_blank" rel="noreferrer">
               <Button size="xs" variant="outline">
-                {config?.source === "repo" ? "Edit on GitHub" : "Create .pragent.yaml"} <ExternalLink />
+                {config?.source === "repo" ? "Edit on GitHub" : "Create .pragent.yaml"} <ArrowSquareOut />
               </Button>
             </a>
           </>
@@ -2104,7 +2104,7 @@ function IncidentsSection({ repo, incidents, analytics }: { repo: string; incide
       <SectionCard
         title="Recorded incidents & gotchas"
         description="Known regressions, footguns, and production lessons that reviewers guard against."
-        icon={<AlertTriangle />}
+        icon={<Warning />}
         actions={
           <Button size="xs" variant="outline" onClick={() => navigate(`/memory?repo=${encodeURIComponent(repo)}`)}>
             Record incident
@@ -2120,7 +2120,7 @@ function IncidentsSection({ repo, incidents, analytics }: { repo: string; incide
                 return (
                   <li key={m.id} className="grid gap-2 px-5 py-4">
                     <div className="flex items-start gap-2.5">
-                      <ShieldAlert className="mt-0.5 size-4 shrink-0 text-destructive" />
+                      <ShieldWarning className="mt-0.5 size-4 shrink-0 text-destructive" />
                       <p className="max-w-[74ch] text-sm leading-relaxed text-foreground">{m.text}</p>
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5 pl-6 text-xs">
@@ -2143,7 +2143,7 @@ function IncidentsSection({ repo, incidents, analytics }: { repo: string; incide
               })}
             </ul>
           ) : (
-            <Empty title="No incidents recorded for this repository" icon={<CheckCircle2 />}>
+            <Empty title="No incidents recorded for this repository" icon={<CheckCircle />}>
               Capture post-mortem lessons as <code>incident</code> entries in Repo Memory so PR Agent flags recurring failure modes automatically.
             </Empty>
           )}
@@ -2153,7 +2153,7 @@ function IncidentsSection({ repo, incidents, analytics }: { repo: string; incide
       <SectionCard
         title="Recurring review hotspots"
         description="Top finding categories and severities from live repository analytics."
-        icon={<ShieldAlert />}
+        icon={<ShieldWarning />}
       >
         <div id="wiki-inc-hotspots" className="grid gap-5 md:grid-cols-2">
           <div className="grid gap-3">
@@ -2230,7 +2230,7 @@ function ChangelogSection({
       <Card id="wiki-chg-sync" className="flex flex-wrap items-center justify-between gap-3 p-4">
         <div className="flex min-w-0 items-start gap-3">
           <div className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-primary/25 bg-primary/10 text-primary">
-            <Sparkles className="size-4" />
+            <Sparkle className="size-4" />
           </div>
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
@@ -2244,14 +2244,14 @@ function ChangelogSection({
           </div>
         </div>
         <Button size="xs" variant="outline" onClick={onOpenSettings}>
-          <Settings2 /> Configure sync
+          <Faders /> Configure sync
         </Button>
       </Card>
 
       <SectionCard
         title="Pull request stream"
         description="Live pull requests fetched from GitHub with projected wiki section impact."
-        icon={<History />}
+        icon={<ClockCounterClockwise />}
         actions={
           <SegmentedControl
             value={prStateFilter}
@@ -2296,7 +2296,7 @@ function ChangelogSection({
                       </div>
                       <a href={pr.url} target="_blank" rel="noreferrer" aria-label={`Open PR #${pr.number}`}>
                         <Button size="xs" variant="ghost">
-                          <ExternalLink />
+                          <ArrowSquareOut />
                         </Button>
                       </a>
                     </div>

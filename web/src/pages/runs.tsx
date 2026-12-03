@@ -1,18 +1,18 @@
 import { useUser } from "@clerk/react";
 import {
-  AlertTriangle,
-  Bot,
-  CheckCheck,
-  CheckCircle2,
+  ArrowSquareOut,
+  ArrowsClockwise,
+  CheckCircle,
+  Checks,
   Clock,
-  ExternalLink,
-  GitCommitHorizontal,
+  GitCommit,
+  MagnifyingGlass,
   PlayCircle,
-  RefreshCw,
-  Search,
+  Robot,
   Terminal,
+  Warning,
   X,
-} from "lucide-react";
+} from "@phosphor-icons/react";
 import { useMemo, useState } from "react";
 import { PageTitle } from "@/components/page";
 import {
@@ -167,11 +167,11 @@ export default function RunsPage() {
           <>
             {queuedRuns.length > 1 && (
               <Button busy={busy === "approve-all"} onClick={approveAll}>
-                <CheckCheck /> Approve all queued ({queuedRuns.length})
+                <Checks /> Approve all queued ({queuedRuns.length})
               </Button>
             )}
             <Button variant="outline" onClick={q.reload} busy={q.loading}>
-              <RefreshCw /> Refresh
+              <ArrowsClockwise /> Refresh
             </Button>
           </>
         }
@@ -200,7 +200,7 @@ export default function RunsPage() {
           label="Completed"
           value={counts.completed}
           hint={counts.all > 0 ? `${Math.round((counts.completed / counts.all) * 100)}% completion rate` : "No runs yet"}
-          icon={<CheckCircle2 />}
+          icon={<CheckCircle />}
           tone="success"
           onClick={() => setTab("completed")}
           className={tab === "completed" ? "border-success/50" : undefined}
@@ -209,7 +209,7 @@ export default function RunsPage() {
           label="Failed"
           value={counts.failed}
           hint={counts.failed > 0 ? "Inspect error logs" : "No recent failures"}
-          icon={<AlertTriangle />}
+          icon={<Warning />}
           tone={counts.failed > 0 ? "danger" : "neutral"}
           onClick={() => setTab("failed")}
           className={tab === "failed" ? "border-destructive/50" : undefined}
@@ -220,7 +220,7 @@ export default function RunsPage() {
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <div className="relative w-full sm:w-64">
-              <Search className="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground" />
+              <MagnifyingGlass className="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground" />
               <Input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
@@ -319,7 +319,7 @@ export default function RunsPage() {
                             <span>
                               {r.repo}#{r.pr_number}
                             </span>
-                            <ExternalLink className="size-3 text-muted-foreground" />
+                            <ArrowSquareOut className="size-3 text-muted-foreground" />
                           </a>
                           {r.action && (
                             <span className="rounded-md bg-surface-subtle px-1.5 py-0.5 text-[11px] text-muted-foreground ring-1 ring-inset ring-border/70">
@@ -335,7 +335,7 @@ export default function RunsPage() {
                       </td>
                       <td className="px-2.5 py-3">
                         {r.sha ? (
-                          <CodeChip icon={<GitCommitHorizontal />} copyText={String(r.sha)} title={`Copy SHA ${r.sha}`}>
+                          <CodeChip icon={<GitCommit />} copyText={String(r.sha)} title={`Copy SHA ${r.sha}`}>
                             {String(r.sha).slice(0, 7)}
                           </CodeChip>
                         ) : (
@@ -343,7 +343,7 @@ export default function RunsPage() {
                         )}
                       </td>
                       <td className="px-2.5 py-3">
-                        <CodeChip icon={<Bot />} className="max-w-44">
+                        <CodeChip icon={<Robot />} className="max-w-44">
                           {agentLabel}
                         </CodeChip>
                       </td>
@@ -437,7 +437,7 @@ export default function RunsPage() {
 
             {detailError && bucketStatus(detail.status) === "failed" && (
               <div className="flex items-start gap-2.5 rounded-lg border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive">
-                <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+                <Warning className="mt-0.5 size-4 shrink-0" />
                 <div className="min-w-0">
                   <p className="font-medium">Failure diagnostic</p>
                   <p className="mt-0.5 break-words font-mono text-[11px] opacity-90">{detailError}</p>
@@ -462,7 +462,7 @@ export default function RunsPage() {
                 )}
                 <a href={`https://github.com/${detail.repo}/pull/${detail.pr_number}`} target="_blank" rel="noreferrer">
                   <Button size="xs" variant="outline">
-                    GitHub PR <ExternalLink />
+                    GitHub PR <ArrowSquareOut />
                   </Button>
                 </a>
                 <CopyButton

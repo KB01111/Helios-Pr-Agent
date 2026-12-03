@@ -1,4 +1,4 @@
-import { ExternalLink, GitBranch, GitPullRequest, Loader2, Sparkles } from "lucide-react";
+import { ArrowSquareOut, CircleNotch, GitBranch, GitPullRequest, Sparkle } from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
 import { Badge, Button, CodeChip, Dialog, Field, Input, Select, Switch, cn, relTime, useAction } from "@/components/ui";
 import { isValidRepo, useApi, type RepoPull } from "@/lib/api";
@@ -162,7 +162,7 @@ export function ReviewPrDialog({
               </span>
               {loadingPulls ? (
                 <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                  <Loader2 className="size-3 animate-spin text-primary" /> Loading…
+                  <CircleNotch className="size-3 animate-spin text-primary" /> Loading…
                 </span>
               ) : (
                 <span className="font-mono text-[11px] text-muted-foreground">{pulls.length} open</span>
@@ -212,7 +212,7 @@ export function ReviewPrDialog({
                             className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                             aria-label={`Open PR #${p.number} on GitHub`}
                           >
-                            <ExternalLink className="size-3.5" />
+                            <ArrowSquareOut className="size-3.5" />
                           </a>
                         )}
                       </button>
@@ -237,7 +237,7 @@ export function ReviewPrDialog({
             Cancel
           </Button>
           <Button disabled={!canRun} busy={busy === "review-pr"} onClick={submit}>
-            <Sparkles /> Run review
+            <Sparkle /> Run review
           </Button>
         </div>
       </div>

@@ -1,25 +1,25 @@
 import { Show, SignIn, UserButton, useUser } from "@clerk/react";
 import {
   BookOpen,
-  Bot,
   Brain,
-  ChevronRight,
-  FolderGit2,
+  CaretRight,
+  Gear,
+  GitFork,
   GitPullRequest,
-  LayoutDashboard,
-  Menu,
+  HardDrives,
+  List,
+  MagnifyingGlass,
   Monitor,
   Moon,
   PlayCircle,
-  Search,
-  Server,
-  Settings,
-  ShieldAlert,
+  Robot,
   ShieldCheck,
-  Sparkles,
+  ShieldWarning,
+  Sparkle,
+  SquaresFour,
   Sun,
   X,
-} from "lucide-react";
+} from "@phosphor-icons/react";
 import { useEffect, useState, type ReactNode } from "react";
 import { CommandPalette } from "./components/command-palette";
 import { ReviewPrDialog } from "./components/review-pr-dialog";
@@ -57,20 +57,20 @@ interface NavItem {
   path: string;
   label: string;
   section: "Review" | "Intelligence" | "Platform";
-  icon: typeof Bot;
+  icon: typeof Robot;
   pill?: string;
   page: () => ReactNode;
 }
 
 const NAV: NavItem[] = [
-  { key: "overview", path: "/", label: "Overview", section: "Review", icon: LayoutDashboard, page: () => <OverviewPage /> },
+  { key: "overview", path: "/", label: "Overview", section: "Review", icon: SquaresFour, page: () => <OverviewPage /> },
   { key: "inbox", path: "/inbox", label: "PR Inbox", section: "Review", icon: GitPullRequest, page: () => <InboxPage /> },
   { key: "runs", path: "/runs", label: "Review Runs", section: "Review", icon: PlayCircle, page: () => <RunsPage /> },
   { key: "wiki", path: "/wiki", label: "Repo Wiki", section: "Intelligence", icon: BookOpen, pill: "New", page: () => <WikiPage /> },
   { key: "memory", path: "/memory", label: "Memory", section: "Intelligence", icon: Brain, page: () => <MemoryPage /> },
-  { key: "repos", path: "/repos", label: "Repositories", section: "Platform", icon: FolderGit2, page: () => <ReposPage /> },
-  { key: "agents", path: "/agents", label: "Agents", section: "Platform", icon: Bot, page: () => <AgentsPage /> },
-  { key: "settings", path: "/settings", label: "Settings", section: "Platform", icon: Settings, page: () => <SettingsPage /> },
+  { key: "repos", path: "/repos", label: "Repositories", section: "Platform", icon: GitFork, page: () => <ReposPage /> },
+  { key: "agents", path: "/agents", label: "Agents", section: "Platform", icon: Robot, page: () => <AgentsPage /> },
+  { key: "settings", path: "/settings", label: "Settings", section: "Platform", icon: Gear, page: () => <SettingsPage /> },
 ];
 
 const NAV_SECTIONS: ("Review" | "Intelligence" | "Platform")[] = ["Review", "Intelligence", "Platform"];
@@ -260,7 +260,7 @@ function NotAllowed({ userId }: { userId: string }) {
     <div className="grid min-h-full place-items-center bg-background p-4">
       <Card className="max-w-lg p-6">
         <div className="flex items-center gap-2.5 text-warning">
-          <ShieldAlert className="size-5" />
+          <ShieldWarning className="size-5" />
           <h1 className="text-base font-semibold tracking-tight text-foreground">Not on the allowlist</h1>
         </div>
         <p className="mt-3 text-sm leading-relaxed text-muted-foreground">
@@ -290,7 +290,7 @@ function BackendSwitch({ me, compact = false }: { me: Me; compact?: boolean }) {
   if (compact) {
     return (
       <div className="inline-flex items-center gap-1.5">
-        <Server className="size-3.5 shrink-0 text-muted-foreground" />
+        <HardDrives className="size-3.5 shrink-0 text-muted-foreground" />
         <Select
           value={current}
           onChange={(e) => selectBackend(e.target.value as BackendId)}
@@ -519,13 +519,13 @@ function Shell({ me }: { me: Me }) {
         {/* Top Utility Bar */}
         <header className="sticky top-0 z-30 flex h-14 items-center gap-2.5 border-b border-border/80 bg-background/85 px-4 backdrop-blur-md sm:px-6">
           <Button variant="ghost" size="xs" className="md:hidden" aria-label="Open menu" onClick={() => setOpen(true)}>
-            <Menu />
+            <List />
           </Button>
 
           {/* Route breadcrumb */}
           <div className="flex min-w-0 items-center gap-1.5 text-sm">
             <span className="hidden text-muted-foreground sm:inline">{isCallback ? "Platform" : active.section}</span>
-            <ChevronRight className="hidden size-3.5 text-muted-foreground/60 sm:inline" />
+            <CaretRight className="hidden size-3.5 text-muted-foreground/60 sm:inline" />
             <span className="truncate font-semibold tracking-tight text-foreground">
               {isCallback ? "GitHub App Setup" : active.label}
             </span>
@@ -540,7 +540,7 @@ function Shell({ me }: { me: Me }) {
               aria-label="Quick search"
               className="flex h-8 cursor-pointer items-center gap-2 rounded-lg border border-border bg-surface-subtle/80 px-2.5 text-xs text-muted-foreground transition-colors hover:border-ring/50 hover:text-foreground sm:w-52 lg:w-64"
             >
-              <Search className="size-3.5 shrink-0" />
+              <MagnifyingGlass className="size-3.5 shrink-0" />
               <span className="hidden flex-1 truncate text-left sm:inline">Search repos, wiki, PRs…</span>
               <kbd className="hidden sm:inline-flex">⌘K</kbd>
             </button>
@@ -552,7 +552,7 @@ function Shell({ me }: { me: Me }) {
 
             {/* Quick Review PR CTA */}
             <Button size="sm" onClick={() => setReviewOpen(true)}>
-              <Sparkles />
+              <Sparkle />
               <span className="hidden sm:inline">Review PR</span>
             </Button>
 

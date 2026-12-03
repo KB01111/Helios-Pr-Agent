@@ -1,23 +1,23 @@
 import {
-  Activity,
-  AlertTriangle,
   ArrowUpRight,
+  ArrowsClockwise,
   BookOpen,
   Brain,
   Check,
-  CheckCircle2,
-  CircleSlash,
+  CheckCircle,
   Cpu,
-  FolderGit2,
   GitBranch,
+  GitFork,
   GitPullRequest,
+  HardDrives,
   PlayCircle,
-  RefreshCw,
-  Server,
-  ShieldAlert,
+  Prohibit,
+  Pulse,
   ShieldCheck,
-  Sparkles,
-} from "lucide-react";
+  ShieldWarning,
+  Sparkle,
+  Warning,
+} from "@phosphor-icons/react";
 import { useState, type ReactNode } from "react";
 import { PageSection, PageTitle } from "@/components/page";
 import { ReviewPrDialog } from "@/components/review-pr-dialog";
@@ -44,7 +44,7 @@ import { navigate } from "@/lib/router";
 import { QuickConnectAppButton, startManifest } from "./github-app";
 
 function HealthRow({ ok, label, detail }: { ok: boolean | null; label: string; detail?: ReactNode }) {
-  const Icon = ok === null ? CircleSlash : ok ? CheckCircle2 : AlertTriangle;
+  const Icon = ok === null ? Prohibit : ok ? CheckCircle : Warning;
   return (
     <div className="flex items-start justify-between gap-3 px-5 py-3">
       <div className="flex min-w-0 items-start gap-2.5">
@@ -201,10 +201,10 @@ export default function OverviewPage() {
         actions={
           <>
             <Button onClick={() => setReviewOpen(true)}>
-              <Sparkles /> Review a PR
+              <Sparkle /> Review a PR
             </Button>
             <Button variant="outline" onClick={q.reload} busy={q.loading}>
-              <RefreshCw /> Refresh
+              <ArrowsClockwise /> Refresh
             </Button>
           </>
         }
@@ -275,7 +275,7 @@ export default function OverviewPage() {
           label="Repositories covered"
           value={repos.length}
           hint={`${agents?.length ?? 0} active agent${(agents?.length ?? 0) === 1 ? "" : "s"}`}
-          icon={<FolderGit2 />}
+          icon={<GitFork />}
           tone="accent"
           onClick={() => navigate("/repos")}
         />
@@ -315,7 +315,7 @@ export default function OverviewPage() {
         <SectionCard
           title="Needs attention"
           description="Pull requests, queued runs, and repository learnings waiting on review or approval."
-          icon={<ShieldAlert className="text-warning" />}
+          icon={<ShieldWarning className="text-warning" />}
           badge={
             <Badge tone="warning" className="font-mono tabular-nums">
               {blockedPrs.length + (queuedRuns.length > 0 ? 1 : 0) + (pendingMem > 0 ? 1 : 0)} items
@@ -380,7 +380,7 @@ export default function OverviewPage() {
           <SectionCard
             title="Review quality & findings"
             description={`${analytics.findings.total} finding${analytics.findings.total === 1 ? "" : "s"} across ${analytics.prs.total} tracked PR${analytics.prs.total === 1 ? "" : "s"}`}
-            icon={<Activity />}
+            icon={<Pulse />}
             actions={
               analytics.findings.signal_rate !== null && (
                 <Badge tone={analytics.findings.signal_rate >= 75 ? "success" : "warning"} className="font-mono tabular-nums">
@@ -629,7 +629,7 @@ export default function OverviewPage() {
           <SectionCard
             title="Backend"
             description={health ? `Store: ${health.store}` : undefined}
-            icon={<Server />}
+            icon={<HardDrives />}
             badge={<StatusPill tone={health?.ok ? "success" : "warning"}>{health?.ok ? "Healthy" : "Check"}</StatusPill>}
             padded={false}
           >
@@ -661,7 +661,7 @@ export default function OverviewPage() {
                 <>
                   {!app.ok && (
                     <Button size="sm" busy={busy === "auto-setup"} onClick={autoConfigureApp}>
-                      <Sparkles /> Auto-fix
+                      <Sparkle /> Auto-fix
                     </Button>
                   )}
                   <Button size="sm" variant="outline" onClick={() => navigate("/settings")}>
@@ -689,7 +689,7 @@ export default function OverviewPage() {
                 <ul className="space-y-1 text-xs text-warning">
                   {app.problems.map((p) => (
                     <li key={p} className="flex items-start gap-2">
-                      <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                      <Warning className="mt-0.5 size-3.5 shrink-0" />
                       <span>{p}</span>
                     </li>
                   ))}
@@ -735,7 +735,7 @@ export default function OverviewPage() {
 
       {!!status?.settings.errors.length && (
         <Card className="border-warning/40">
-          <CardHeader title="Settings errors" icon={<AlertTriangle className="text-warning" />} />
+          <CardHeader title="Settings errors" icon={<Warning className="text-warning" />} />
           <ul className="space-y-2 px-5 py-4 text-sm">
             {status.settings.errors.map((e) => (
               <li key={e} className="flex items-start gap-2">

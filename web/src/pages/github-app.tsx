@@ -1,16 +1,16 @@
 import {
-  AlertCircle,
+  ArrowSquareOut,
+  CaretDown,
+  CaretRight,
   Check,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  ExternalLink,
-  KeyRound,
-  Loader2,
+  CheckCircle,
+  CircleNotch,
+  Key,
   ShieldCheck,
-  Sparkles,
-  Webhook,
-} from "lucide-react";
+  Sparkle,
+  WarningCircle,
+  WebhooksLogo,
+} from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
 import { PageTitle } from "@/components/page";
 import {
@@ -92,15 +92,15 @@ export function QuickConnectAppButton({
   if (!webhookBase) return null;
   return (
     <Button size={size} onClick={() => startManifest({ webhookBase })}>
-      <Sparkles /> {label}
+      <Sparkle /> {label}
     </Button>
   );
 }
 
 const SETUP_STEPS = [
   { icon: ShieldCheck, title: "Register on GitHub", detail: "Creates a private App with least-privilege PR & Check Run permissions." },
-  { icon: KeyRound, title: "Encrypt credentials", detail: "Exchanges the manifest code and stores the PEM key & webhook secret in Redis." },
-  { icon: Webhook, title: "Select repositories", detail: "Verifies webhook delivery and lets you pick exactly which repos to enable." },
+  { icon: Key, title: "Encrypt credentials", detail: "Exchanges the manifest code and stores the PEM key & webhook secret in Redis." },
+  { icon: WebhooksLogo, title: "Select repositories", detail: "Verifies webhook delivery and lets you pick exactly which repos to enable." },
 ];
 
 /** One-click App creation & auto-configuration card. Shown on Settings when the App is not set up yet. */
@@ -114,7 +114,7 @@ export function CreateAppCard({ webhookBase }: { webhookBase: string | null }) {
   return (
     <Card className="overflow-hidden border-primary/30 bg-card lg:col-span-2">
       <CardHeader
-        icon={<Sparkles className="text-primary" />}
+        icon={<Sparkle className="text-primary" />}
         badge={<Badge tone="accent">1-click manifest setup</Badge>}
         title="Connect & auto-configure GitHub App"
         description="Confirms on GitHub, stores encrypted credentials, wires webhooks, and creates your default reviewer — then you choose which repositories to enable."
@@ -147,14 +147,14 @@ export function CreateAppCard({ webhookBase }: { webhookBase: string | null }) {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-3">
             <Button type="submit" disabled={!webhookBase || !name.trim()}>
-              <Sparkles /> Connect GitHub App automatically <ExternalLink />
+              <Sparkle /> Connect GitHub App automatically <ArrowSquareOut />
             </Button>
             <button
               type="button"
               onClick={() => setShowCustom((v) => !v)}
               className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-surface-subtle hover:text-foreground"
             >
-              {showCustom ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+              {showCustom ? <CaretDown className="size-3.5" /> : <CaretRight className="size-3.5" />}
               Customize app name or organization
             </button>
           </div>
@@ -162,7 +162,7 @@ export function CreateAppCard({ webhookBase }: { webhookBase: string | null }) {
           <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
             <span>Webhook target:</span>
             {webhookUrl ? (
-              <CodeChip copyText={webhookUrl} icon={<Webhook />}>
+              <CodeChip copyText={webhookUrl} icon={<WebhooksLogo />}>
                 {webhookUrl}
               </CodeChip>
             ) : (
@@ -291,9 +291,9 @@ export default function GithubAppCallback() {
                   {s.state === "done" ? (
                     <Check className="size-3" />
                   ) : s.state === "active" ? (
-                    <Loader2 className="size-3 animate-spin" />
+                    <CircleNotch className="size-3 animate-spin" />
                   ) : s.state === "error" ? (
-                    <AlertCircle className="size-3" />
+                    <WarningCircle className="size-3" />
                   ) : (
                     idx + 1
                   )}
@@ -327,7 +327,7 @@ export default function GithubAppCallback() {
               <div className="grid gap-5">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="flex items-start gap-2.5">
-                    <CheckCircle2 className="mt-0.5 size-5 shrink-0 text-success" />
+                    <CheckCircle className="mt-0.5 size-5 shrink-0 text-success" />
                     <div>
                       <div className="flex flex-wrap items-center gap-2">
                         <h2 className="text-base font-semibold tracking-tight text-foreground">{q.data.name} is connected</h2>
@@ -352,7 +352,7 @@ export default function GithubAppCallback() {
 
                 {autoRedirect ? (
                   <div className="flex items-center gap-2.5 rounded-lg border border-primary/25 bg-primary/8 px-4 py-3 text-sm text-foreground">
-                    <Loader2 className="size-4 shrink-0 animate-spin text-primary" />
+                    <CircleNotch className="size-4 shrink-0 animate-spin text-primary" />
                     <span>Redirecting to GitHub so you can grant access to your repositories — then pick the ones to enable on the Repositories page…</span>
                   </div>
                 ) : (
@@ -364,7 +364,7 @@ export default function GithubAppCallback() {
                 <div className="flex flex-wrap items-center gap-2">
                   <a href={q.data.install_url}>
                     <Button>
-                      Install on repositories now <ExternalLink />
+                      Install on repositories now <ArrowSquareOut />
                     </Button>
                   </a>
                   {autoRedirect && (

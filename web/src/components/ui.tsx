@@ -1,6 +1,6 @@
 // Design system UI primitives styled with Tailwind v4 semantic tokens.
 import { clsx, type ClassValue } from "clsx";
-import { AlertCircle, Check, CheckCircle2, Copy, Loader2, Sparkles, X } from "lucide-react";
+import { Check, CheckCircle, CircleNotch, Copy, Sparkle, WarningCircle, X } from "@phosphor-icons/react";
 import { createContext, useCallback, useContext, useEffect, useState, type ComponentProps, type ReactNode } from "react";
 import { twMerge } from "tailwind-merge";
 
@@ -44,7 +44,7 @@ export function Button({
         className,
       )}
     >
-      {busy && <Loader2 className="animate-spin" />}
+      {busy && <CircleNotch className="animate-spin" />}
       {children}
     </button>
   );
@@ -287,7 +287,7 @@ export function FeaturePreviewBadge({
         className,
       )}
     >
-      <Sparkles className="size-2.5 shrink-0" />
+      <Sparkle className="size-2.5 shrink-0" />
       {label}
     </span>
   );
@@ -682,7 +682,7 @@ export function CopyButton({
 export function Spinner({ label = "Loading…" }: { label?: string }) {
   return (
     <div className="flex items-center gap-2.5 p-6 text-sm text-muted-foreground">
-      <Loader2 className="size-4 animate-spin text-primary" />
+      <CircleNotch className="size-4 animate-spin text-primary" />
       <span>{label}</span>
     </div>
   );
@@ -692,7 +692,7 @@ export function ErrorBox({ error, onRetry }: { error: string; onRetry?: () => vo
   return (
     <div className="my-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive">
       <span className="flex min-w-0 items-center gap-2 break-words">
-        <AlertCircle className="size-4 shrink-0" />
+        <WarningCircle className="size-4 shrink-0" />
         <span>{error}</span>
       </span>
       {onRetry && (
@@ -833,9 +833,9 @@ export function ToastProvider({ children }: { children: ReactNode }) {
             )}
           >
             {t.tone === "error" ? (
-              <AlertCircle className="mt-0.5 size-4 shrink-0 text-destructive" />
+              <WarningCircle className="mt-0.5 size-4 shrink-0 text-destructive" />
             ) : (
-              <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-success" />
+              <CheckCircle className="mt-0.5 size-4 shrink-0 text-success" />
             )}
             <span className="min-w-0 flex-1 break-words">{t.text}</span>
             <button
