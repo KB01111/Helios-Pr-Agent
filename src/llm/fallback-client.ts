@@ -1,6 +1,7 @@
 import type { Env } from "../env";
 import type { RepoLlmOverride } from "../config/repos";
 import {
+  CompletionLengthError,
   LLMClient,
   type ChatCompletionResult,
   type ChatMessage,
@@ -40,7 +41,12 @@ export interface ActiveProviderState {
   failovers: FailoverEvent[];
 }
 
-export type LlmClientFactory = (cfg: ProviderEndpointConfig) => Pick<LLMClient, "chatCompletion" | "chatWithTools">;
+/** The subset of `LLMClient` the failover chain needs, plus the optional effort downgrade hook. */
+export type ResilientLlmClient = Pick<LLMClient, "chatCompletion" | "chatWithTools"> & {
+  downgradeReasoningEffort?: () => string | undefined;
+};
+
+export type LlmClientFactory = (cfg: ProviderEndpointConfig) => ResilientLlmClient;
 
 /**
  * Resolves the OpenRouter base URL, automatically routing through Cloudflare AI Gateway
@@ -73,9 +79,10 @@ export function buildProviderChain(env: Env, override?: RepoLlmOverride): Provid
       apiKey: openCodeKey,
       model: (override?.primaryModel || env.OPENCODE_GO_MODEL || "deepseek-v4.1-flash").trim(),
       reasoningEffort: (override?.primaryReasoningEffort || env.OPENCODE_GO_REASONING_EFFORT || "high").trim(),
-      // Leave uncapped on OpenCode Go: deepseek-v4.1-flash @ high reasoning can use >16k reasoning tokens
-      // within its 384k output limit before emitting the final JSON review.
-      maxOutputTokens: undefined,
+      // The endpoint defaults to 4096-8192 output tokens, which high reasoning can consume
+      // before emitting the final JSON review. Pin the larger default here; a completion that
+      // still truncates on reasoning is retried at "low" effort before failing over.
+      maxOutputTokens: 8_192,
     });
   }
 
@@ -95,7 +102,7 @@ export function buildProviderChain(env: Env, override?: RepoLlmOverride): Provid
       model: orModel,
       reasoningEffort: orEffort,
       // Explicit cap prevents OpenRouter from pre-reserving 131k output tokens and returning HTTP 402
-      maxOutputTokens: 4_096,
+      maxOutputTokens: 8_192,
     });
 
     const freeModel = (override?.freeFallbackModel ?? env.OPENROUTER_FREE_FALLBACK_MODEL ?? "").trim();
@@ -107,7 +114,7 @@ export function buildProviderChain(env: Env, override?: RepoLlmOverride): Provid
         apiKey: openRouterKey,
         model: freeModel,
         reasoningEffort: orEffort,
-        maxOutputTokens: 4_096,
+        maxOutputTokens: 8_192,
       });
     }
   }
@@ -158,7 +165,7 @@ const defaultClientFactory: LlmClientFactory = (cfg) =>
  */
 export class FallbackLlmClient implements Pick<LLMClient, "chatCompletion" | "chatWithTools"> {
   private activeIndex = 0;
-  private readonly clients: Array<Pick<LLMClient, "chatCompletion" | "chatWithTools">>;
+  private readonly clients: ResilientLlmClient[];
   readonly failovers: FailoverEvent[] = [];
 
   constructor(
@@ -181,35 +188,56 @@ export class FallbackLlmClient implements Pick<LLMClient, "chatCompletion" | "ch
     };
   }
 
-  private async runWithFailover<T>(
-    op: (client: Pick<LLMClient, "chatCompletion" | "chatWithTools">) => Promise<T>,
-  ): Promise<T> {
+  private async runWithFailover<T>(op: (client: ResilientLlmClient) => Promise<T>): Promise<T> {
     let lastError: unknown;
     for (let idx = this.activeIndex; idx < this.clients.length; idx++) {
       this.activeIndex = idx;
-      try {
-        return await op(this.clients[idx]);
-      } catch (err) {
-        lastError = err;
-        const nextIdx = idx + 1;
-        if (nextIdx >= this.clients.length || !shouldFailoverError(err)) {
-          throw err;
+      let effortDowngrades = 0;
+      for (;;) {
+        try {
+          return await op(this.clients[idx]);
+        } catch (err) {
+          lastError = err;
+          // Reasoning can fill the whole output budget and leave no room for the answer. Retry
+          // the same provider at a lower effort before spending the next provider in the chain;
+          // this is the common failure for high-effort DeepSeek reviews.
+          if (
+            err instanceof CompletionLengthError &&
+            err.reasoningExhausted &&
+            effortDowngrades < 2
+          ) {
+            const nextEffort = this.clients[idx].downgradeReasoningEffort?.();
+            if (nextEffort) {
+              effortDowngrades += 1;
+              core.warning(
+                `LLM output truncated by reasoning on ${this.chain[idx].label} (${this.chain[idx].model}); ` +
+                  `retrying at reasoning effort=${nextEffort}.`,
+              );
+              continue;
+            }
+          }
+
+          const nextIdx = idx + 1;
+          if (nextIdx >= this.clients.length || !shouldFailoverError(err)) {
+            throw err;
+          }
+          const from = this.chain[idx];
+          const to = this.chain[nextIdx];
+          const reason = errorMessage(err).slice(0, 240);
+          const httpStatus = extractHttpStatus(err);
+          this.failovers.push({
+            fromSlot: from.slot,
+            fromModel: from.model,
+            toSlot: to.slot,
+            toModel: to.model,
+            reason,
+            httpStatus,
+          });
+          core.warning(
+            `LLM failover: ${from.label} (${from.model}) failed (${reason}) -> switching to ${to.label} (${to.model})`,
+          );
+          break;
         }
-        const from = this.chain[idx];
-        const to = this.chain[nextIdx];
-        const reason = errorMessage(err).slice(0, 240);
-        const httpStatus = extractHttpStatus(err);
-        this.failovers.push({
-          fromSlot: from.slot,
-          fromModel: from.model,
-          toSlot: to.slot,
-          toModel: to.model,
-          reason,
-          httpStatus,
-        });
-        core.warning(
-          `LLM failover: ${from.label} (${from.model}) failed (${reason}) -> switching to ${to.label} (${to.model})`,
-        );
       }
     }
     throw lastError;
