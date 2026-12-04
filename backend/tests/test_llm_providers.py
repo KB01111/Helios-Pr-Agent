@@ -218,6 +218,28 @@ def test_opencode_free_model_uses_console_endpoint():
     assert model == "deepseek-v4.1-flash-free"
 
 
+def test_exhausted_opencode_free_quota_uses_configured_free_fallback(monkeypatch):
+    from review.pipeline import call_llm
+
+    monkeypatch.setenv("LLM_PROVIDER", "opencode_go")
+    monkeypatch.setenv("LLM_MODEL", "deepseek-v4.1-flash-free")
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "opencode-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "openrouter-key")
+    calls = []
+
+    class Client:
+        async def post(self, url, *, headers, json):
+            calls.append((url, headers["Authorization"], json["model"]))
+            if len(calls) == 1:
+                return _Resp(429)
+            return _Resp(data={"choices": [{"message": {"content": "reviewed"}}]})
+
+    assert asyncio.run(call_llm([], repo="owner/repo", pr_number=1, client=Client())) == "reviewed"
+    assert calls[-1] == (
+        "https://openrouter.ai/api/v1/chat/completions", "Bearer openrouter-key", "openrouter/free"
+    )
+
+
 def test_review_opencode_go_sends_stable_session_header(monkeypatch):
     calls = []
     _install_fake_httpx(monkeypatch, calls)
