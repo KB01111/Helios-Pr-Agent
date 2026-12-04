@@ -14,6 +14,7 @@ import inspect
 import json
 import logging
 import re
+import sys
 import time
 import uuid
 from contextlib import AsyncExitStack
@@ -263,9 +264,6 @@ def _attach_finding_comment_meta(
         rec["delivered"] = True
         rec["updated_at"] = _now_iso()
         store.rset_json(fkey, rec, ex=dm.FINDING_TTL_S)
-        if cur_state != norm_state and norm_state in {"resolved", "dismissed"}:
-            log.info("review_metrics: finding_outcome repo=%s pr=%s state=%s severity=%s",
-                     repo, pr_number, norm_state, rec.get("severity"))
         return rec
 
 
@@ -360,7 +358,10 @@ def set_finding_state(
             rec["state_reason"] = str(reason)[:500]
         if by is not None:
             rec["state_by"] = str(by)[:80]
-        store.rset_json(fkey, rec, ex=dm.FINDING_TTL_S)
+        saved = store.rset_json(fkey, rec, ex=dm.FINDING_TTL_S)
+        if saved and cur_state != norm_state and norm_state in {"resolved", "dismissed"}:
+            log.info("review_metrics: finding_outcome repo=%s pr=%s state=%s severity=%s",
+                     repo, pr_number, norm_state, rec.get("severity"))
         return rec
 
 
@@ -941,6 +942,7 @@ async def publish_review(
 
             journal_key = f"review-delivery:{delivery_key}" if delivery_key else None
             journal = await store.arget_json(journal_key) if journal_key else None
+            inline_findings = findings_list
             if isinstance(journal, dict):
                 delivery_marker = journal["marker"]
                 recovered = journal.get("review")
@@ -961,7 +963,10 @@ async def publish_review(
                             break
                 if recovered:
                     resp = httpx.Response(200, json=recovered)
-                    findings_list = journal["findings"]
+                    inline_findings = journal["findings"]
+                    inline_fingerprints = {item.get("fingerprint") for item in inline_findings}
+                    fallback_findings = [item for item in findings_list if item.get("fingerprint") not in inline_fingerprints]
+                    findings_list = [*inline_findings, *fallback_findings]
                 else:
                     # Preserve the claim and publish in the sticky summary. A
                     # missing receipt cannot establish that the POST failed.
@@ -986,7 +991,7 @@ async def publish_review(
 
             if resp.status_code in (200, 201):
                 review_posted = True
-                inline_count = len(findings_list)
+                inline_count = len(inline_findings)
                 data = resp.json() if hasattr(resp, "json") else {}
                 if isinstance(data, dict):
                     if journal_key:
@@ -1010,7 +1015,7 @@ async def publish_review(
                             log.warning("review.publisher: failed fetching inline comment IDs (%s)", type(exc).__name__)
                     if posted_comments:
                         _match_posted_comments_to_findings(
-                            repo, pr_int, findings_list, posted_comments, persist=persist_comment_ids
+                            repo, pr_int, inline_findings, posted_comments, persist=persist_comment_ids
                         )
             elif resp.status_code >= 500 or resp.status_code == 408:
                 fallback_findings = list(findings_list)
@@ -1112,7 +1117,7 @@ async def publish_review(
         "inline_count": inline_count,
         "fallback_count": len(fallback_findings),
         "inline_fallback": bool(fallback_findings),
-        "findings": findings_list,
+        "findings": findings_list if pr_comment_posted else inline_findings if review_posted else findings_list,
     }
     if summary_error is not None:
         result["summary_error"] = summary_error
@@ -1594,8 +1599,14 @@ async def run_structured_review(
             for finding in existing_findings:
                 # LEFT lines are tied to the old PR base. RIGHT lines remain
                 # tied to the head and can still use a verified head-to-head delta.
-                if (finding.get("state", "open") == "open"
-                        and (reset_anchors or str(finding.get("side") or "").upper() == "LEFT")):
+                file = parsed_diff.get_file(str(finding.get("file") or ""), exact=True)
+                lost_right_anchor = file is None or any(
+                    line not in file.right_lines
+                    for line in (finding.get("start_line"), finding.get("end_line"))
+                )
+                if (finding.get("state", "open") == "open" and (
+                    reset_anchors or str(finding.get("side") or "").upper() == "LEFT" or lost_right_anchor
+                )):
                     finding["state"] = "outdated"
                     if finding.get("fingerprint"):
                         staged_outdated_fps.append(finding["fingerprint"])
@@ -1646,6 +1657,7 @@ async def run_structured_review(
             await publication.enter_async_context(
                 store.akey_lock(f"review-publish:{_norm_repo(repo)}:{pr_number}", lease_s=300, wait_s=15)
             )
+            await publication.enter_async_context(asyncio.timeout(240))
             if _review_checkpoint(repo, pr_number) != (
                 prior_reviewed_sha, prior_partial, prior_base_ref, prior_base_sha
             ):
@@ -1890,6 +1902,7 @@ async def run_structured_review(
         await publication.enter_async_context(
             store.akey_lock(f"review-publish:{_norm_repo(repo)}:{pr_number}", lease_s=300, wait_s=15)
         )
+        await publication.enter_async_context(asyncio.timeout(240))
         if _review_checkpoint(repo, pr_number) != (
             prior_reviewed_sha, prior_partial, prior_base_ref, prior_base_sha
         ):
@@ -2001,7 +2014,7 @@ async def run_structured_review(
                 )
                 if applied_lbls:
                     logs.append(f"review_only: applied auto-labels {', '.join(applied_lbls)}.")
-            if head_sha and findings_reconciled:
+            if head_sha and findings_reconciled and (pub["pr_comment_posted"] or not pub["fallback_count"]):
                 if set_last_reviewed_sha(
                     repo, pr_number, head_sha, expected_sha=prior_reviewed_sha, partial=partial,
                     base_ref=base_ref, base_sha=base_sha,
@@ -2027,6 +2040,8 @@ async def run_structured_review(
             merged_config=merged_cfg,
         )
     finally:
-        await publication.aclose()
-        if own_gh and hasattr(gh, "aclose"):
-            await gh.aclose()
+        try:
+            await publication.__aexit__(*sys.exc_info())
+        finally:
+            if own_gh and hasattr(gh, "aclose"):
+                await gh.aclose()

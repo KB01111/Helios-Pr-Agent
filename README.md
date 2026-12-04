@@ -118,6 +118,10 @@ private repos, the GitHub token needs `repo` scope.
   Set `PR_AGENT_LIGHTWEIGHT_ONLY=1` on the FastAPI Cloud deployment to disable
   review jobs and webhook processing there. GitHub sends signed events to
   `/api/webhooks/github` on the dashboard for the Dokploy backend.
+  The dashboard can accept a separate `REVIEW_OPERATOR_TOKEN` for the
+  `REVIEW_OPERATOR_REPO` repository. It can queue a review and read that
+  repository's manual run receipt. The dashboard's Dokploy and Cloudflare Access
+  credentials stay on the Worker.
 - **PR Inbox & Merge Readiness (0–100) (`backend/merge/` + `PR inbox` tab)** —
   deterministic score from conflicts, CI checks, open findings by severity, unresolved
   human threads, approvals, safety flags, test coverage, branch freshness, and blocking

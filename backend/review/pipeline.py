@@ -5,6 +5,7 @@ Reuses the existing LLM routing, OpenRouter fallback, and glob helpers from
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -328,10 +329,16 @@ async def call_llm(
 
     async def _post(http_client: Any, target_model: str, use_json_mode: bool) -> Any:
         payload: dict[str, Any] = {"model": target_model, "messages": messages}
+        if llm_provider == "openrouter" and target_model == OPENROUTER_FALLBACK_MODEL:
+            payload["max_tokens"] = 3500
         if use_json_mode:
             payload["response_format"] = {"type": "json_object"}
         started = time.monotonic()
-        response = await http_client.post(llm_url, headers=req_headers, json=payload)
+        try:
+            async with asyncio.timeout(90):
+                response = await http_client.post(llm_url, headers=req_headers, json=payload)
+        except TimeoutError as exc:
+            raise LLMCallError(f"review model {target_model} exceeded the request deadline") from exc
         if logs is not None:
             usage = {}
             if response.status_code == 200:

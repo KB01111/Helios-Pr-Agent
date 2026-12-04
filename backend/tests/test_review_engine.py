@@ -267,6 +267,7 @@ def test_fetch_incremental_diff_compare_and_fallbacks():
     client2 = _MockGitHubClient(compare_404)
     res2 = asyncio.run(fetch_incremental_diff(client2, "o/r", 7, "base000", "bbb2222", "deadbeef", "tok"))
     assert res2.is_incremental is False
+    assert res2.diverged
     assert res2.incremental_from is None
     assert res2.diff == full_diff
     assert any("falling back to full PR diff" in n for n in res2.notes)
@@ -1496,7 +1497,9 @@ def test_inline_publish_recovers_review_after_lost_post_response():
     import httpx
 
     published = []
-    finding = {"file": "src/app.py", "start_line": 1, "end_line": 1, "title": "Handle empty input"}
+    finding = {"file": "src/app.py", "start_line": 1, "end_line": 1, "title": "Handle empty input",
+               "fingerprint": "finding-one"}
+    new_finding = {**finding, "title": "Handle null input", "fingerprint": "finding-two"}
 
     def github(method, url, headers, params, body):
         if url.endswith("/pulls/48/reviews"):
@@ -1508,18 +1511,20 @@ def test_inline_publish_recovers_review_after_lost_post_response():
             return _FakeResp(200, [])
         return _FakeResp(201, {"id": 2})
 
-    async def send():
+    async def send(findings):
         return await publish_review(
-            "o/r", 48, "abc123", {"summary": "Reviewed"}, [finding],
+            "o/r", 48, "abc123", {"summary": "Reviewed"}, findings,
             agent_key="reviewer", agent_name="Reviewer", github_token="tok",
             delivery_key="test-review-48", client=_MockGitHubClient(github),
         )
 
     with pytest.raises(httpx.ReadTimeout):
-        asyncio.run(send())
-    result = asyncio.run(send())
+        asyncio.run(send([finding]))
+    result = asyncio.run(send([finding, new_finding]))
     assert len(published) == 1
     assert result["review_id"] == 1 and result["pr_comment_posted"]
+    assert result["fallback_count"] == 1
+    assert {item["fingerprint"] for item in result["findings"]} == {"finding-one", "finding-two"}
 
 
 def test_publish_review_multiline_422_succeeds_on_single_line_retry():
@@ -2022,7 +2027,7 @@ def test_publisher_reconciliation_checkpoint_no_diff_guards_anchor_fallback_miss
         if "/contents/" in url:
             return _FakeResp(404)
         if "/compare/" in url:
-            return _FakeResp(404, {"message": "Not Found"})
+            return _FakeResp(503, {"message": "Unavailable"})
         if method == "GET" and url.endswith("/pulls/21"):
             return _FakeResp(200, text=_file_diff("app.py", 2))
         if method == "GET" and url.endswith("/issues/21/comments"):

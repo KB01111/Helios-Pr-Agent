@@ -3057,6 +3057,8 @@ async def trigger_manual_pr_review(
     body: ManualReviewBody = Body(default_factory=ManualReviewBody),
 ) -> dict[str, Any]:
     if not _review_operator_ok(request, f"{owner}/{name}"):
+        if os.getenv("BACKEND_REVIEW_TOKEN", "").strip() and not _get_api_token():
+            raise HTTPException(status_code=401, detail="invalid or missing API token")
         _require_auth(request)
     repo = _require_repo(owner, name)
     pr_num = _require_pr_number(pr_number)

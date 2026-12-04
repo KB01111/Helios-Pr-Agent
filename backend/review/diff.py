@@ -590,7 +590,7 @@ async def fetch_incremental_diff(
                     params={"per_page": 1},
                 )
                 metadata = comparison.json() if comparison.status_code == 200 else {}
-                diverged = metadata.get("status") in {"diverged", "behind"}
+                diverged = comparison.status_code == 404 or metadata.get("status") in {"diverged", "behind"}
                 merge_base = metadata.get("merge_base_commit") or {}
                 if metadata.get("status") != "ahead" or str(merge_base.get("sha", "")).lower() != safe_last.lower():
                     raise DiffFetchError("previous review head is not a verified ancestor")
