@@ -110,7 +110,11 @@ private repos, the GitHub token needs `repo` scope.
   report token counts when the provider supplies them.
   Operators can configure `BACKEND_REVIEW_TOKEN` and `BACKEND_REVIEW_REPO` to
   authorize manual reviews for one repository without sharing the dashboard's
-  administrative API token.
+  administrative API token. A manual review uses the verified incremental scope
+  by default. Set `force_full` in the review request to rebuild the baseline.
+  The hosted dashboard routes review jobs and their state to Dokploy. FastAPI
+  Cloud serves the lightweight health endpoint. Dashboard reviews run as queued
+  jobs on Dokploy so they can finish after the browser request returns.
 - **PR Inbox & Merge Readiness (0–100) (`backend/merge/` + `PR inbox` tab)** —
   deterministic score from conflicts, CI checks, open findings by severity, unresolved
   human threads, approvals, safety flags, test coverage, branch freshness, and blocking

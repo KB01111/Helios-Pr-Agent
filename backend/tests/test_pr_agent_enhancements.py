@@ -349,7 +349,10 @@ def test_review_operator_token_is_scoped_to_one_repository(monkeypatch):
     monkeypatch.setenv("BACKEND_REVIEW_REPO", "owner/allowed")
     monkeypatch.setattr(main.runtime_settings, "refresh", lambda: None)
 
-    async def review(repo, pr_number, *, force_full):
+    review_calls = []
+
+    async def review(repo, pr_number, *, force_full, run_id=None):
+        review_calls.append((repo, pr_number, force_full, run_id))
         return {"repo": repo, "pr_number": pr_number}
 
     monkeypatch.setattr(main, "_run_manual_review_for_pr", review)
@@ -360,6 +363,11 @@ def test_review_operator_token_is_scoped_to_one_repository(monkeypatch):
     assert client.post("/repos/Owner/Other/pulls/3/review", headers=operator).status_code == 401
     assert client.get("/github-app/health", headers=operator).status_code == 401
     assert client.post("/repos/Owner/Other/pulls/3/review", headers=admin).status_code == 200
+    queued = client.post(
+        "/repos/Owner/Allowed/pulls/3/review", headers=operator, json={"queued": True, "force_full": True}
+    ).json()
+    assert queued["status"] == "queued"
+    assert review_calls[-1][1:] == (3, True, queued["run_id"])
 
 
 def test_installation_webhooks_do_not_auto_add_repos_but_clean_up_removed(monkeypatch):

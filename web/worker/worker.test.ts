@@ -1,7 +1,7 @@
 import { exportJWK, generateKeyPair, SignJWT, type CryptoKey } from "jose";
 import { beforeAll, describe, expect, it } from "vitest";
 import { AuthError, frontendApiFromPublishableKey, isAllowed, verifySession, type AuthEnv } from "./auth";
-import { listBackends, pickBackend } from "./backends";
+import { accessHeaders, listBackends, pickBackend, pickOperationsBackend } from "./backends";
 import { autoConfigureGitHubApp, completeManifest } from "./github-app";
 import { isAllowedRoute } from "./routes";
 
@@ -121,6 +121,18 @@ describe("pickBackend", () => {
   it("defaults to primary and honours the requested backend", () => {
     expect(pickBackend(both)?.id).toBe("primary");
     expect(pickBackend(both, "backup")).toMatchObject({ id: "backup", url: "https://b.dev", token: "t2" });
+  });
+  it("keeps operational state on Dokploy even when an old client selects primary", () => {
+    const isolated = {
+      ...both, OPERATIONS_BACKEND: "backup" as const,
+      DOKPLOY_ACCESS_CLIENT_ID: "service-id", DOKPLOY_ACCESS_CLIENT_SECRET: "service-secret",
+    };
+    const backend = pickOperationsBackend(isolated, "primary");
+    expect(backend?.id).toBe("backup");
+    expect(accessHeaders(backend!)).toEqual({
+      "CF-Access-Client-Id": "service-id", "CF-Access-Client-Secret": "service-secret",
+    });
+    expect(pickOperationsBackend({ ...isolated, BACKUP_BACKEND_URL: "" })).toBeNull();
   });
   it("falls back to the first backend that has a token", () => {
     expect(pickBackend({ ...both, BACKEND_API_TOKEN: "" })?.id).toBe("backup");
