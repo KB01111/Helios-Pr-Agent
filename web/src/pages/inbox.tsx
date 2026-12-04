@@ -15,7 +15,7 @@ import {
   Wrench,
   X,
 } from "@phosphor-icons/react";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { PageTitle } from "@/components/page";
 import { ReviewPrDialog } from "@/components/review-pr-dialog";
 import {
@@ -40,8 +40,9 @@ import {
   cn,
   relTime,
   useAction,
+  useToast,
 } from "@/components/ui";
-import { useApi, useQuery, type Band, type Finding, type InboxPR } from "@/lib/api";
+import { useApi, useQuery, type Band, type Finding, type FixRun, type InboxPR } from "@/lib/api";
 import { useSearchParam } from "@/lib/router";
 
 export const BAND: Record<Band, { label: string; tone: "success" | "info" | "warning" | "danger" }> = {
@@ -382,9 +383,17 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
   const api = useApi();
   const { busy, run } = useAction();
   const q = useQuery(() => api.readiness(pr.repo, pr.pr_number), [pr.repo, pr.pr_number, pr.score]);
+  const fixesQ = useQuery(() => api.pullFixes(pr.repo, pr.pr_number), [pr.repo, pr.pr_number]);
   const [findingFilter, setFindingFilter] = useState<"open" | "resolved" | "dismissed" | "all">("open");
   const [dismissTarget, setDismissTarget] = useState<Finding | null>(null);
   const [dismissReason, setDismissReason] = useState("");
+  const [fixTarget, setFixTarget] = useState<{
+    scope: "single" | "all-critical" | "all-major" | "all";
+    finding?: Finding;
+  } | null>(null);
+  // Kept at the PR level so closing/reopening the dialog cannot start a second
+  // fix while the first request is still in flight.
+  const [fixPending, setFixPending] = useState(false);
 
   const setState = async (f: Finding, state: "dismissed" | "resolved" | "open", reason?: string) => {
     const ok = await run(
@@ -422,20 +431,35 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
           <span className="font-mono tabular-nums text-muted-foreground">threshold ≥{pr.score_threshold}</span>
           {activity_stale && <StatusPill tone="warning">Activity updated — recompute recommended</StatusPill>}
         </div>
-        <Button
-          size="xs"
-          variant="outline"
-          busy={busy === "full"}
-          onClick={async () => {
-            const ok = await run("full", () => api.review(pr.repo, pr.pr_number, true), "Full re-review completed");
-            if (ok) {
-              await q.reload();
-              onChanged();
-            }
-          }}
-        >
-          <Sparkle /> Full re-review
-        </Button>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {openCount > 0 && (
+            <Button
+              size="xs"
+              variant="primary"
+              onClick={() =>
+                setFixTarget({
+                  scope: findings.some((f) => f.state === "open" && f.severity === "critical") ? "all-critical" : "all",
+                })
+              }
+            >
+              <Wrench /> {findings.some((f) => f.state === "open" && f.severity === "critical") ? "AI Fix critical" : "AI Fix PR"}
+            </Button>
+          )}
+          <Button
+            size="xs"
+            variant="outline"
+            busy={busy === "full"}
+            onClick={async () => {
+              const ok = await run("full", () => api.review(pr.repo, pr.pr_number, true), "Full re-review completed");
+              if (ok) {
+                await q.reload();
+                onChanged();
+              }
+            }}
+          >
+            <Sparkle /> Full re-review
+          </Button>
+        </div>
       </div>
 
       <div className="grid gap-5 lg:grid-cols-[minmax(0,0.95fr)_minmax(0,1.4fr)]">
@@ -538,6 +562,62 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
               </ul>
             </div>
           )}
+
+          {(fixesQ.data?.items?.length ?? 0) > 0 && (
+            <div className="surface-panel rounded-xl border border-border bg-card p-4">
+              <h3 className="mb-2.5 flex items-center gap-1.5 text-sm font-semibold tracking-tight text-foreground">
+                <Wrench className="size-4 text-primary" /> AI coding agent fixes
+              </h3>
+              <ul className="space-y-2 text-xs">
+                {(fixesQ.data?.items ?? []).slice(0, 5).map((fx) => (
+                  <li
+                    key={fx.id}
+                    className="grid gap-1.5 rounded-lg border border-border/70 bg-surface-subtle/65 px-3 py-2"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <StatusPill
+                          tone={
+                            fx.status === "completed"
+                              ? "success"
+                              : fx.status === "preview"
+                                ? "info"
+                                : fx.status === "failed"
+                                  ? "danger"
+                                  : "neutral"
+                          }
+                        >
+                          {fx.status}
+                        </StatusPill>
+                        <Badge>{fx.mode}</Badge>
+                        {fx.commit_sha && <CodeChip>{fx.commit_sha.slice(0, 8)}</CodeChip>}
+                      </div>
+                      <span className="font-mono text-[11px] text-muted-foreground">{relTime(fx.created_at)}</span>
+                    </div>
+                    {fx.summary && <p className="leading-relaxed text-foreground/90">{fx.summary}</p>}
+                    {fx.error && <p className="text-destructive">{fx.error}</p>}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {fx.files_changed.map((f) => (
+                        <CodeChip key={f} className="text-[10px]">
+                          {f}
+                        </CodeChip>
+                      ))}
+                      {fx.pr_url && (
+                        <a
+                          href={fx.pr_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="ml-auto inline-flex items-center gap-1 font-medium text-primary hover:underline"
+                        >
+                          Stacked PR #{fx.pr_number_created ?? ""} <ArrowSquareOut className="size-3" />
+                        </a>
+                      )}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
         </div>
 
         <div className="grid h-fit gap-3">
@@ -614,6 +694,13 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
                   <div className="mt-3.5 flex flex-wrap items-center gap-1.5 border-t border-border/70 pt-2.5">
                     {f.state === "open" ? (
                       <>
+                        <Button
+                          size="xs"
+                          variant="primary"
+                          onClick={() => setFixTarget({ scope: "single", finding: f })}
+                        >
+                          <Wrench /> AI Fix
+                        </Button>
                         <Button size="xs" variant="outline" busy={busy === f.fingerprint} onClick={() => setState(f, "resolved")}>
                           Mark resolved
                         </Button>
@@ -704,6 +791,179 @@ function PrDetail({ pr, onChanged }: { pr: InboxPR; onChanged: () => void }) {
           </div>
         </form>
       </Dialog>
+
+      {fixTarget && (
+        <AiFixDialog
+          repo={pr.repo}
+          prNumber={pr.pr_number}
+          scope={fixTarget.scope}
+          finding={fixTarget.finding}
+          pending={fixPending}
+          onPendingChange={setFixPending}
+          onClose={() => setFixTarget(null)}
+          onResult={async (out) => {
+            // Every run is persisted (including previews/failures), so always
+            // refresh history; only delivered fixes change readiness/inbox.
+            await fixesQ.reload();
+            if (out.status === "completed") {
+              await q.reload();
+              onChanged();
+            }
+          }}
+        />
+      )}
     </div>
+  );
+}
+
+function AiFixDialog({
+  repo,
+  prNumber,
+  scope,
+  finding,
+  pending,
+  onPendingChange,
+  onClose,
+  onResult,
+}: {
+  repo: string;
+  prNumber: number;
+  scope: "single" | "all-critical" | "all-major" | "all";
+  finding?: Finding;
+  pending: boolean;
+  onPendingChange: (pending: boolean) => void;
+  onClose: () => void;
+  onResult: (out: FixRun) => Promise<void>;
+}) {
+  const api = useApi();
+  const toast = useToast();
+  const { busy, run } = useAction();
+  const [instruction, setInstruction] = useState("");
+  const [result, setResult] = useState<FixRun | null>(null);
+  const inFlightRef = useRef(false);
+
+  const execute = async (mode: "preview" | "stacked" | "push") => {
+    if (pending || inFlightRef.current) return;
+    inFlightRef.current = true;
+    onPendingChange(true);
+    try {
+      const out = await run(
+        `fix:${mode}`,
+        () =>
+          api.runPullFix(repo, prNumber, {
+            fingerprints: finding ? [finding.fingerprint] : undefined,
+            scope,
+            instruction: instruction.trim() || undefined,
+            mode,
+          }),
+      );
+      if (!out) return;
+      setResult(out);
+      const succeeded = mode === "preview" ? out.status === "preview" : out.status === "completed";
+      if (succeeded) {
+        toast(
+          mode === "preview"
+            ? "Generated AI fix preview"
+            : mode === "stacked"
+              ? "Opened stacked AI fix PR"
+              : "Pushed AI fix commit to PR branch",
+        );
+      } else if (out.status === "failed") {
+        toast(out.error || "AI fix failed", "error");
+      }
+      // Persist history for every saved run, then refresh readiness only for a
+      // delivered fix.
+      await onResult(out);
+    } finally {
+      inFlightRef.current = false;
+      onPendingChange(false);
+    }
+  };
+
+  return (
+    <Dialog
+      open
+      onClose={onClose}
+      title={finding ? `AI Coding Agent Fix · ${finding.file}:${finding.start_line}` : `AI Coding Agent Fix · PR #${prNumber}`}
+      description={
+        finding
+          ? finding.title
+          : scope === "all-critical"
+            ? "Generate and apply verified fixes for all open critical findings on this PR."
+            : "Generate and apply verified fixes for open findings on this PR."
+      }
+      wide
+    >
+      <div className="grid gap-4">
+        <Field
+          label="Optional extra guidance"
+          hint="Leave blank to let the AI coding agent apply the finding's suggested fix or synthesize a minimal patch."
+        >
+          <Textarea
+            value={instruction}
+            onChange={(e) => setInstruction(e.target.value)}
+            placeholder="e.g. Preserve existing error types and avoid changing public function signatures."
+            className="min-h-20 text-xs"
+          />
+        </Field>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" busy={busy === "fix:preview"} disabled={busy !== null || pending} onClick={() => void execute("preview")}>
+            <FileCode /> Preview diff
+          </Button>
+          <Button variant="primary" busy={busy === "fix:stacked"} disabled={busy !== null || pending} onClick={() => void execute("stacked")}>
+            <Wrench /> Open stacked fix PR
+          </Button>
+          <Button variant="subtle" busy={busy === "fix:push"} disabled={busy !== null || pending} onClick={() => void execute("push")}>
+            <Sparkle /> Push commit to PR branch
+          </Button>
+        </div>
+
+        {result && (
+          <div className="grid gap-2.5 rounded-xl border border-border bg-surface-subtle/60 p-4 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <StatusPill
+                  tone={
+                    result.status === "completed"
+                      ? "success"
+                      : result.status === "preview"
+                        ? "info"
+                        : result.status === "failed"
+                          ? "danger"
+                          : "neutral"
+                  }
+                >
+                  {result.status}
+                </StatusPill>
+                <Badge>{result.mode}</Badge>
+                {result.commit_sha && <CodeChip>{result.commit_sha.slice(0, 8)}</CodeChip>}
+                {result.branch && <CodeChip tone="info">{result.branch}</CodeChip>}
+              </div>
+              {result.pr_url && (
+                <a
+                  href={result.pr_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 font-medium text-primary hover:underline"
+                >
+                  Open stacked PR #{result.pr_number_created ?? ""} <ArrowSquareOut className="size-3.5" />
+                </a>
+              )}
+            </div>
+
+            {result.summary && <p className="leading-relaxed text-foreground">{result.summary}</p>}
+            {result.error && <p className="rounded-md border border-destructive/30 bg-destructive/8 p-2.5 text-destructive">{result.error}</p>}
+            {result.diff && <PatchPreview patch={result.diff} />}
+          </div>
+        )}
+
+        <div className="flex justify-end border-t border-border/70 pt-3">
+          <Button variant="outline" onClick={onClose}>
+            Close
+          </Button>
+        </div>
+      </div>
+    </Dialog>
   );
 }
