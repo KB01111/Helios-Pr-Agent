@@ -1111,6 +1111,7 @@ def verify_and_filter_findings(
             "source": coerced.source,
             "state": "open",
             "learning_ids": list(coerced.learning_ids),
+            "code_span": str(code_span or "")[:8000],
             "fingerprint": fp,
         }
 

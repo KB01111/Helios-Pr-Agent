@@ -686,6 +686,133 @@ def test_command_naming_two_findings_requests_clarification(monkeypatch):
     assert store.rget_json(dm.finding_key(REPO, 7, fp2))["state"] == "open"  # nosec B101
 
 
+def test_fix_unmatched_fingerprint_is_rejected(monkeypatch):
+    calls: list[dict] = []
+    _install_fake_httpx(monkeypatch, calls)
+    invoked: list[dict] = []
+
+    async def fake_run(*args, **kwargs):
+        invoked.append(kwargs)
+        return {"status": "no_changes"}
+
+    monkeypatch.setattr(chat.autofix_service, "run_pr_fix", fake_run)
+    res = asyncio.run(
+        chat.handle_pr_mention(
+            REPO, 7, body="@pr-agent fix deadbeef12345678", author="alice", association="OWNER"
+        )
+    )
+    assert res["fix"]["status"] == "no_match"
+    assert invoked == []
+
+
+def test_fix_push_requires_write_permission(monkeypatch):
+    calls: list[dict] = []
+    _install_fake_httpx(monkeypatch, calls)
+
+    async def deny_write(*args, **kwargs):
+        return False
+
+    captured: dict = {}
+
+    async def fake_run(*args, **kwargs):
+        captured.update(kwargs)
+        return {
+            "id": "fix_test",
+            "mode": "preview",
+            "status": "preview",
+            "summary": "preview",
+            "diff": "",
+        }
+
+    monkeypatch.setattr(chat.events, "_actor_has_write_permission", deny_write)
+    monkeypatch.setattr(chat.autofix_service, "run_pr_fix", fake_run)
+    asyncio.run(
+        chat.handle_pr_mention(
+            REPO,
+            7,
+            body="@pr-agent fix all-critical",
+            author="readonly",
+            association="COLLABORATOR",
+            autofix_mode="push",
+        )
+    )
+    assert captured["mode"] == "preview"
+
+
+def test_fix_fingerprint_forwards_trailing_guidance(monkeypatch):
+    calls: list[dict] = []
+    _install_fake_httpx(monkeypatch, calls)
+    fp = dm.finding_fingerprint("backend/auth.py", "line1", "security", "SQL injection risk")
+    store.rset_json(
+        dm.finding_key(REPO, 7, fp),
+        {
+            "fingerprint": fp,
+            "file": "backend/auth.py",
+            "start_line": 1,
+            "end_line": 1,
+            "severity": "major",
+            "category": "security",
+            "title": "SQL injection risk",
+            "state": "open",
+        },
+        ex=dm.FINDING_TTL_S,
+    )
+    captured: dict = {}
+
+    async def fake_run(*args, **kwargs):
+        captured.update(kwargs)
+        return {"status": "no_changes", "summary": "No changes"}
+
+    monkeypatch.setattr(chat.autofix_service, "run_pr_fix", fake_run)
+    asyncio.run(
+        chat.handle_pr_mention(
+            REPO, 7, body=f"@pr-agent fix {fp} preserve error types", author="alice", association="OWNER"
+        )
+    )
+    assert captured["fingerprints"] == [fp]
+    assert captured["instruction"] == "preserve error types"
+
+
+def test_explicit_fingerprint_wins_over_reply_thread():
+    fp1 = dm.finding_fingerprint("backend/auth.py", "thread", "security", "Thread finding")
+    fp2 = dm.finding_fingerprint("backend/auth.py", "fingerprint", "bug", "Named finding")
+    store.rset_json(
+        dm.finding_key(REPO, 7, fp1),
+        {
+            "fingerprint": fp1,
+            "file": "backend/auth.py",
+            "start_line": 1,
+            "end_line": 1,
+            "severity": "major",
+            "category": "security",
+            "title": "Thread finding",
+            "state": "open",
+            "comment_id": 501,
+        },
+        ex=dm.FINDING_TTL_S,
+    )
+    store.rset_json(
+        dm.finding_key(REPO, 7, fp2),
+        {
+            "fingerprint": fp2,
+            "file": "backend/auth.py",
+            "start_line": 2,
+            "end_line": 2,
+            "severity": "major",
+            "category": "bug",
+            "title": "Named finding",
+            "state": "open",
+            "comment_id": 502,
+        },
+        ex=dm.FINDING_TTL_S,
+    )
+    matched, ambiguous = chat._resolve_finding_target(
+        REPO, 7, comment_id=501, in_reply_to=501, path="backend/auth.py", query=fp2
+    )
+    assert ambiguous == []
+    assert matched is not None and matched[0] == fp2
+
+
 def test_dismiss_checks_thread_identity_before_title_matching(monkeypatch):
     calls: list[dict] = []
     _install_fake_httpx(monkeypatch, calls)
