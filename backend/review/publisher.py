@@ -1590,13 +1590,17 @@ async def run_structured_review(
             invalidation_diff,
             pr_diff=pr_diff_for_anchors if has_open_left else None,
         )
-        if reset_anchors:
+        if reset_anchors or base_changed:
             for finding in existing_findings:
-                if finding.get("state", "open") == "open":
+                # LEFT lines are tied to the old PR base. RIGHT lines remain
+                # tied to the head and can still use a verified head-to-head delta.
+                if (finding.get("state", "open") == "open"
+                        and (reset_anchors or str(finding.get("side") or "").upper() == "LEFT")):
                     finding["state"] = "outdated"
                     if finding.get("fingerprint"):
                         staged_outdated_fps.append(finding["fingerprint"])
-            staged_remaps = {}
+            for fingerprint in staged_outdated_fps:
+                staged_remaps.pop(fingerprint, None)
         if staged_outdated_fps:
             logs.append(f"review_only: staged {len(staged_outdated_fps)} previous finding(s) as outdated.")
 

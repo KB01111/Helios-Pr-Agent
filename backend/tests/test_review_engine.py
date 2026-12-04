@@ -1460,6 +1460,38 @@ def test_large_review_reuses_completed_batch_after_provider_failure(monkeypatch)
     assert any("reused=1" in line for line in completed["logs"])
 
 
+def test_base_sha_change_retires_left_anchors_at_same_head():
+    repo, pr, head = "o/r", 49, "abc123"
+    set_last_reviewed_sha(repo, pr, head, base_ref="main", base_sha="oldbase")
+    findings = [
+        {"fingerprint": dm.finding_fingerprint("src/app.py", side, "bug", side),
+         "file": "src/app.py", "start_line": 1, "end_line": 1, "side": side, "title": side}
+        for side in ("LEFT", "RIGHT")
+    ]
+    save_pr_findings(repo, pr, findings, head_sha=head)
+
+    def github(method, url, headers, params, body):
+        assert "/compare/" not in url
+        if "/contents/" in url:
+            return _FakeResp(404)
+        if url.endswith("/pulls/49"):
+            return _FakeResp(200, text=_file_diff("src/app.py", 4))
+        return _FakeResp(200, []) if method == "GET" else _FakeResp(201, {"id": 49})
+
+    async def llm(*_):
+        return json.dumps({"summary": "Reviewed after base advance.", "findings": []})
+
+    result = asyncio.run(run_structured_review(
+        {"id": "reviewer"},
+        {"repo": repo, "pr_number": pr, "sha": head, "base_ref": "main",
+         "base_sha": "newbase", "github_token": "tok"},
+        github_client=_MockGitHubClient(github), llm_call=llm,
+    ))
+    assert result["status"] == "completed"
+    assert [finding["side"] for finding in result["findings"]] == ["RIGHT"]
+    assert [finding["side"] for finding in list_pr_findings(repo, pr, state="outdated")] == ["LEFT"]
+
+
 def test_inline_publish_recovers_review_after_lost_post_response():
     import httpx
 
