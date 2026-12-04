@@ -38,12 +38,28 @@ PRHEAD_TTL_S = 30 * 24 * 3600
 DELIVERY_TTL_S = 24 * 3600
 FINDING_TTL_S = 60 * 24 * 3600
 MERGE_REPORT_TTL_S = 60 * 24 * 3600
+FIX_RUN_TTL_S = 30 * 24 * 3600
 MEMORY_MAX_ENTRIES_PER_REPO = 500
+ORG_MEMORY_MAX_ENTRIES = 200
 MEMORY_TEXT_MAX = 2000
 
+_ORG_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
 _FINGERPRINT_RE = re.compile(r"^[0-9a-f]{16,64}$")
 _DELIVERY_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+_FIX_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def valid_org(org: object) -> bool:
+    if not isinstance(org, str) or not _ORG_RE.fullmatch(org):
+        return False
+    return org not in (".", "..")
+
+
+def _o(org: str) -> str:
+    if not valid_org(org):
+        raise ValueError("invalid organization name")
+    return org.lower()
 
 
 def valid_repo(repo: object) -> bool:
@@ -78,6 +94,32 @@ def memory_key(repo: str, mem_id: str) -> str:
 
 def memory_prefix(repo: str) -> str:
     return f"mem:{_r(repo)}:"
+
+
+def org_memory_key(org: str, mem_id: str) -> str:
+    return f"orgmem:{_o(org)}:{mem_id}"
+
+
+def org_memory_prefix(org: str) -> str:
+    return f"orgmem:{_o(org)}:"
+
+
+def wiki_settings_key(repo: str) -> str:
+    return f"wiki:{_r(repo)}:settings"
+
+
+def wiki_index_key(repo: str) -> str:
+    return f"wiki:{_r(repo)}:index"
+
+
+def fix_run_key(repo: str, pr_number: int, run_id: str) -> str:
+    if not isinstance(run_id, str) or not _FIX_ID_RE.fullmatch(run_id):
+        raise ValueError("invalid fix run id")
+    return f"fixrun:{_r(repo)}:{int(pr_number)}:{run_id}"
+
+
+def fix_run_prefix(repo: str, pr_number: int) -> str:
+    return f"fixrun:{_r(repo)}:{int(pr_number)}:"
 
 
 def finding_key(repo: str, pr_number: int, fingerprint: str) -> str:
@@ -199,3 +241,57 @@ class ReadinessReport(BaseModel):
     items: list[ReadinessItem] = Field(default_factory=list)
     policy_version: str = "v1"
     computed_at: str = ""
+
+
+class WikiSettings(BaseModel):
+    """Per-repo Repo Wiki opt-in and maintenance configuration.
+
+    Strictly opt-in: ``enabled`` defaults to ``False`` so nothing is ever
+    indexed or synced until a user explicitly turns it on for that repo.
+    """
+
+    enabled: bool = False
+    auto_update_on_merge: bool = False
+    drift_alerts: bool = False
+    sync_policy_changes: bool = False
+    cadence: Literal["every_merge", "daily", "weekly"] = "every_merge"
+    ignored_paths: list[str] = Field(
+        default_factory=lambda: [
+            "dist/**",
+            "build/**",
+            "node_modules/**",
+            ".venv/**",
+            "target/**",
+            "**/*.lock",
+            "docs/generated/**",
+        ],
+        max_length=50,
+    )
+    enabled_at: str | None = None
+    updated_at: str = ""
+
+
+FixMode = Literal["preview", "suggest", "stacked", "push"]
+FixStatus = Literal["preview", "completed", "failed", "no_changes"]
+
+
+class FixRun(BaseModel):
+    """Record of one AI coding agent fix attempt on a PR."""
+
+    id: str = ""
+    repo: str
+    pr_number: int
+    mode: FixMode = "preview"
+    status: FixStatus = "preview"
+    target: str = ""
+    finding_fingerprints: list[str] = Field(default_factory=list)
+    files_changed: list[str] = Field(default_factory=list)
+    summary: str = Field(default="", max_length=2000)
+    diff: str = Field(default="", max_length=32000)
+    branch: str | None = None
+    commit_sha: str | None = None
+    pr_url: str | None = None
+    pr_number_created: int | None = None
+    error: str | None = None
+    author: str | None = None
+    created_at: str = ""

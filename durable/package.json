@@ -1,0 +1,22 @@
+{
+  "name": "pr-agent-durable",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pi Durable sidecar: crash-safe, resumable dispatch of PR Agent runs",
+  "type": "module",
+  "engines": { "node": ">=22.19.0" },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/main.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --test test/durable.test.ts"
+  },
+  "dependencies": {
+    "@earendil-works/chord": "^1.7.0",
+    "@earendil-works/pi-ai": "^1.7.0",
+    "@earendil-works/pi-durable": "^1.7.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "typescript": "^5.9.0"
+  }
+}

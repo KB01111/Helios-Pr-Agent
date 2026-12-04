@@ -842,6 +842,61 @@ def rdelete_if_equal(key: str, token: str) -> bool:
         return False
 
 
+_COMPARE_AND_EXPIRE = (
+    "if redis.call('get', KEYS[1]) == ARGV[1] then "
+    "  return redis.call('expire', KEYS[1], tonumber(ARGV[2])) "
+    "else "
+    "  return 0 "
+    "end"
+)
+
+_COMPARE_AND_SET = (
+    "if redis.call('get', KEYS[1]) == ARGV[1] then "
+    "  redis.call('set', KEYS[1], ARGV[2], 'KEEPTTL') "
+    "  return 1 "
+    "else "
+    "  return 0 "
+    "end"
+)
+
+
+def _eval_script(script: str, key: str, *args: str) -> bool | None:
+    """Run a one-key Lua script on the active remote backend. ``None`` means in-process memory is in use."""
+    if _REDIS is not None:
+        return bool(_REDIS.eval(script, 1, key, *args))
+    if _SDK is not None and hasattr(_SDK, "eval"):
+        return bool(_SDK.eval(script, keys=[key], args=list(args)))  # type: ignore[attr-defined]
+    if _use_rest():
+        return bool(int(_rest_cmd("EVAL", script, "1", key, *args)))  # type: ignore[arg-type]
+    return None
+
+
+def rexpire_if_equal(key: str, token: str, ex: int) -> bool:
+    """Atomically refresh ``key``'s TTL only if it still holds ``token`` (lease renewal that cannot steal a successor's)."""
+    out = _eval_script(_COMPARE_AND_EXPIRE, key, token, str(max(1, int(ex))))
+    if out is not None:
+        return out
+    with _MEM_LOCK:
+        item = _MEM.get(key)
+        if _mem_get(key) != token or item is None:
+            return False
+        _MEM[key] = (item[0], time.time() + max(1, int(ex)))
+        return True
+
+
+def rset_if_equal(key: str, expected: str, value: str) -> bool:
+    """Atomically replace ``key``'s value (keeping its TTL) only if it still equals ``expected``."""
+    out = _eval_script(_COMPARE_AND_SET, key, expected, value)
+    if out is not None:
+        return out
+    with _MEM_LOCK:
+        item = _MEM.get(key)
+        if _mem_get(key) != expected or item is None:
+            return False
+        _MEM[key] = (value, item[1])
+        return True
+
+
 def eval_get(eid: str) -> dict | None:
     rec = rget_json(_eval_key(eid))
     return rec if isinstance(rec, dict) else None
