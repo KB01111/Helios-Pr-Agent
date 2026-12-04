@@ -12,9 +12,11 @@ def plan_batches(files: list[tuple[DiffFile, str]], budget: int) -> tuple[list[s
     batches: list[str] = []
     current = ""
     omitted = 0
-    for _, text in files:
-        header, _, body = text.partition("\n")
+    for file, text in files:
+        header, separator, body = text.partition("\n@@") if file.hunks else text.partition("\n")
         header += "\n"
+        if file.hunks and separator:
+            body = "@@" + body
         leading = header
         hunk = ""
         for line in body.splitlines(keepends=True):

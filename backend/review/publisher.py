@@ -1763,7 +1763,6 @@ async def run_structured_review(
 
             raw_findings = []
             reused_batches = 0
-            fresh_batches = 0
             started = time.monotonic()
             provider, model, _, _ = resolve_llm_runtime()
             for batch in batches:
@@ -1774,8 +1773,6 @@ async def run_structured_review(
                     raw_findings.extend(dm.Finding.model_validate(item) for item in saved)
                     reused_batches += 1
                     continue
-                if fresh_batches >= 8:
-                    raise LLMCallError("review batch limit reached; completed batches saved for retry")
                 findings = await generate_findings(
                     parsed_diff, pr_meta, budgeted_diff=batch,
                     cut_notes=[] if sampled else cut_notes,
@@ -1786,7 +1783,6 @@ async def run_structured_review(
                     if not await store.arset_json(key, [item.model_dump(mode="json") for item in findings], ex=86400):
                         raise LLMCallError("could not save review batch progress")
                 raw_findings.extend(findings)
-                fresh_batches += 1
             logs.append(
                 f"review_metrics: scope={'incremental' if fetched.is_incremental else 'full'} "
                 f"files={len(parsed_diff.files)} batches={len(batches)} reused={reused_batches} "
