@@ -99,6 +99,15 @@ private repos, the GitHub token needs `repo` scope.
   suppression, and finding fingerprinting for incremental `compare` reviews without
   duplicate comments). Reads `.pragent.yaml`/`.pragent.yml` from the PR's **base branch
   only** (cached by blob SHA).
+  The sticky GitHub review comment shows the ten latest reviewed commits, with full
+  or incremental scope, coverage status, and completion time in UTC. The engine
+  verifies ancestry and falls back to a full review after a rebase or base change.
+  Large diffs use bounded batches with saved results so retrying the same review
+  resumes at unfinished work. Missing or oversized individual diff lines leave
+  coverage partial and cause the next review to use the full PR diff. Publication
+  is serialized per PR, with a delivery marker to recover accepted inline reviews
+  after a lost response. Run logs report batch coverage and provider timing and
+  report token counts when the provider supplies them.
 - **PR Inbox & Merge Readiness (0–100) (`backend/merge/` + `PR inbox` tab)** —
   deterministic score from conflicts, CI checks, open findings by severity, unresolved
   human threads, approvals, safety flags, test coverage, branch freshness, and blocking

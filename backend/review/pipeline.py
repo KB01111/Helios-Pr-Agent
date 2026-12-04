@@ -10,6 +10,7 @@ import logging
 import math
 import os
 import re
+import time
 from typing import Any, Awaitable, Callable, Sequence
 
 import httpx
@@ -329,7 +330,25 @@ async def call_llm(
         payload: dict[str, Any] = {"model": target_model, "messages": messages}
         if use_json_mode:
             payload["response_format"] = {"type": "json_object"}
-        return await http_client.post(llm_url, headers=req_headers, json=payload)
+        started = time.monotonic()
+        response = await http_client.post(llm_url, headers=req_headers, json=payload)
+        if logs is not None:
+            usage = {}
+            if response.status_code == 200:
+                try:
+                    usage = response.json().get("usage") or {}
+                except (ValueError, AttributeError):
+                    pass
+            counts = " ".join(
+                f"{key}={usage[key]}" for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+                if isinstance(usage, dict) and isinstance(usage.get(key), int)
+            )
+            logs.append(
+                f"review_metrics: provider={llm_provider} model={target_model} "
+                f"http={response.status_code} latency_ms={int(1000 * (time.monotonic() - started))}"
+                + (f" {counts}" if counts else "")
+            )
+        return response
 
     own = client is None
     http_client = client or httpx.AsyncClient(timeout=120.0)
