@@ -3032,7 +3032,15 @@ async def trigger_manual_pr_review(
     request: Request,
     body: ManualReviewBody = Body(default_factory=ManualReviewBody),
 ) -> dict[str, Any]:
-    _require_auth(request)
+    review_token = os.getenv("BACKEND_REVIEW_TOKEN", "").strip()
+    review_repo = os.getenv("BACKEND_REVIEW_REPO", "").strip().lower()
+    review_auth = (request.headers.get("Authorization") or "").strip()
+    scoped_review = (
+        review_token and review_repo == f"{owner}/{name}".lower()
+        and _constant_time_equal(review_auth, f"Bearer {review_token}")
+    )
+    if not scoped_review:
+        _require_auth(request)
     repo = _require_repo(owner, name)
     pr_num = _require_pr_number(pr_number)
     await asyncio.to_thread(runtime_settings.refresh)

@@ -108,6 +108,9 @@ private repos, the GitHub token needs `repo` scope.
   is serialized per PR, with a delivery marker to recover accepted inline reviews
   after a lost response. Run logs report batch coverage and provider timing and
   report token counts when the provider supplies them.
+  Operators can configure `BACKEND_REVIEW_TOKEN` and `BACKEND_REVIEW_REPO` to
+  authorize manual reviews for one repository without sharing the dashboard's
+  administrative API token.
 - **PR Inbox & Merge Readiness (0–100) (`backend/merge/` + `PR inbox` tab)** —
   deterministic score from conflicts, CI checks, open findings by severity, unresolved
   human threads, approvals, safety flags, test coverage, branch freshness, and blocking
