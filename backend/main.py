@@ -334,6 +334,9 @@ class ApproveBody(BaseModel):
 
 @asynccontextmanager
 async def _lifespan(application: FastAPI):
+    if _lightweight_only():
+        yield
+        return
     # Import the router once up front: concurrent first-time imports from
     # worker threads can hit Python's import-lock deadlock detection.
     try:
@@ -363,6 +366,17 @@ async def _lifespan(application: FastAPI):
 
 
 app = FastAPI(title="PR-Agent Cloud Backend", version="0.2.0", lifespan=_lifespan)
+
+
+def _lightweight_only() -> bool:
+    return os.getenv("PR_AGENT_LIGHTWEIGHT_ONLY", "").strip() == "1"
+
+
+@app.middleware("http")
+async def limit_lightweight_runtime(request: Request, call_next):
+    if _lightweight_only() and (request.method not in {"GET", "HEAD"} or request.url.path not in {"/", "/health"}):
+        return JSONResponse({"detail": "Review operations run on the Dokploy backend."}, status_code=503)
+    return await call_next(request)
 
 app.add_middleware(
     CORSMiddleware,

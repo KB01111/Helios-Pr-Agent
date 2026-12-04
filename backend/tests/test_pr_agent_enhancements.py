@@ -370,6 +370,14 @@ def test_review_operator_token_is_scoped_to_one_repository(monkeypatch):
     assert review_calls[-1][1:] == (3, True, queued["run_id"])
 
 
+def test_lightweight_runtime_serves_health_without_accepting_review_work(monkeypatch):
+    monkeypatch.setenv("PR_AGENT_LIGHTWEIGHT_ONLY", "1")
+    with TestClient(main.app) as client:
+        assert client.get("/health").status_code == 200
+        assert client.post("/repos/Owner/Allowed/pulls/3/review").status_code == 503
+        assert client.post("/webhooks/github").status_code == 503
+
+
 def test_installation_webhooks_do_not_auto_add_repos_but_clean_up_removed(monkeypatch):
     monkeypatch.delenv("GITHUB_WEBHOOK_SECRET", raising=False)
     monkeypatch.setattr(main, "GITHUB_WEBHOOK_SECRET", "")

@@ -115,6 +115,9 @@ private repos, the GitHub token needs `repo` scope.
   The hosted dashboard routes review jobs and their state to Dokploy. FastAPI
   Cloud serves the lightweight health endpoint. Dashboard reviews run as queued
   jobs on Dokploy so they can finish after the browser request returns.
+  Set `PR_AGENT_LIGHTWEIGHT_ONLY=1` on the FastAPI Cloud deployment to disable
+  review jobs and webhook processing there. GitHub sends signed events to
+  `/api/webhooks/github` on the dashboard for the Dokploy backend.
 - **PR Inbox & Merge Readiness (0–100) (`backend/merge/` + `PR inbox` tab)** —
   deterministic score from conflicts, CI checks, open findings by severity, unresolved
   human threads, approvals, safety flags, test coverage, branch freshness, and blocking
