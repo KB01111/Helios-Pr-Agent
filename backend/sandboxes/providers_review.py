@@ -260,10 +260,13 @@ def llm_chat_request(provider: str, model: str, repo: str, pr_number: int) -> tu
     base = LLM_PROVIDERS[provider]["api_base"]
     if provider == "openrouter":
         return f"{base}/chat/completions", {}, normalize_openrouter_model(model)
+    send_model = model[len("openai/"):] if model.startswith("openai/") else model
     headers: dict[str, str] = {}
     if provider == "opencode_go":
         headers[OPENCODE_SESSION_HEADER] = opencode_session_id(repo, pr_number)
-    send_model = model[len("openai/"):] if model.startswith("openai/") else model
+        if send_model == "deepseek-v4.1-flash-free":
+            # The explicitly free Console SKU is served outside the Go catalog.
+            base = "https://opencode.ai/inference/openai/v1"
     return f"{base}/chat/completions", headers, send_model
 
 

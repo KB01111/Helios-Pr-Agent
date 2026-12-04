@@ -212,6 +212,12 @@ def test_review_commandcode_strips_prefix_and_uses_alias_key(monkeypatch):
     assert result["status"] == "completed"  # nosec B101
 
 
+def test_opencode_free_model_uses_console_endpoint():
+    url, _, model = pr.llm_chat_request("opencode_go", "deepseek-v4.1-flash-free", "owner/repo", 1)
+    assert url == "https://opencode.ai/inference/openai/v1/chat/completions"
+    assert model == "deepseek-v4.1-flash-free"
+
+
 def test_review_opencode_go_sends_stable_session_header(monkeypatch):
     calls = []
     _install_fake_httpx(monkeypatch, calls)
