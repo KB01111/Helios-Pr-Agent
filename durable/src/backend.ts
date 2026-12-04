@@ -1,0 +1,61 @@
+/** What the Python backend says about a run when asked to make sure it is being executed. */
+export type EnsureState =
+  | "started" // this call claimed the run and began executing it
+  | "running" // another worker holds a live lease
+  | "busy" // the backend's local queue is full; try again later
+  | "done" // the run reached a terminal status
+  | "failed" // the run is terminal and failed (the backend already recorded why)
+  | "missing"; // no such run or no stored job payload: nothing to execute
+
+export interface BackendClient {
+  /** Idempotent. Throws on a transport error or a non-2xx reply, which the task treats as transient. */
+  ensure(runId: string): Promise<EnsureState>;
+  /** Tell the backend this job was abandoned so it marks the run failed instead of leaving it queued. */
+  giveUp(runId: string, reason: string): Promise<void>;
+  /** Can this worker reach the backend and authenticate? Never throws. */
+  check(): Promise<BackendStatus>;
+}
+
+export type BackendStatus = "ok" | "unauthorized" | "unreachable";
+
+const STATES: ReadonlySet<string> = new Set(["started", "running", "busy", "done", "failed", "missing"]);
+
+export function httpBackend(baseUrl: string, token: string, timeoutMs = 15_000): BackendClient {
+  const base = baseUrl.replace(/\/+$/, "");
+  async function post(path: string, body?: unknown): Promise<unknown> {
+    const res = await fetch(`${base}${path}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) throw new Error(`backend ${path} -> HTTP ${res.status}`);
+    return res.json();
+  }
+  return {
+    async ensure(runId) {
+      const data = (await post(`/internal/durable/runs/${encodeURIComponent(runId)}/ensure`)) as { state?: unknown };
+      if (typeof data?.state !== "string" || !STATES.has(data.state)) {
+        throw new Error(`backend returned an unknown state: ${String(data?.state)}`);
+      }
+      return data.state as EnsureState;
+    },
+    async check() {
+      try {
+        // An unknown run id is answered "missing" once the token is accepted, so this has no side effects.
+        const res = await fetch(`${base}/internal/durable/runs/_handshake/ensure`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (res.status === 401) return "unauthorized";
+        return res.ok ? "ok" : "unreachable";
+      } catch {
+        return "unreachable";
+      }
+    },
+    async giveUp(runId, reason) {
+      await post(`/internal/durable/runs/${encodeURIComponent(runId)}/give-up`, { reason });
+    },
+  };
+}

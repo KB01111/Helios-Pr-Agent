@@ -59,23 +59,31 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
     from backend import decision_flow as decision_flow  # type: ignore[no-redef]
 
 try:
+    import autofix as autofix_mod  # AI coding agent fixes (preview / stacked PR / push)
     import chat as chat_mod  # @pr-agent PR thread commands & Q&A
     import datamodel as dm
+    import doctor  # config self-check (Redis, durable worker wiring)
+    import durable  # Pi Durable worker bridge (crash-safe run delivery)
     import events  # GitHub event router (non-review events, activity log)
     import github_app
     import memory as memory_mod  # repo-specific memory & dismissal learning
     import merge as merge_mod  # merge-readiness scorer, publisher & PR inbox
     import review as review_mod  # structured multi-pass review engine
     import runtime_settings  # provider/model/keys saved from the desktop app (cloud, Redis-backed)
+    import wiki as wiki_mod  # opt-in per-repo Repo Wiki indexing & Q&A
 except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo root
+    from backend import autofix as autofix_mod  # type: ignore[no-redef]
     from backend import chat as chat_mod  # type: ignore[no-redef]
     from backend import datamodel as dm  # type: ignore[no-redef]
+    from backend import doctor as doctor  # type: ignore[no-redef]
+    from backend import durable as durable  # type: ignore[no-redef]
     from backend import events as events  # type: ignore[no-redef]
     from backend import github_app as github_app  # type: ignore[no-redef]
     from backend import memory as memory_mod  # type: ignore[no-redef]
     from backend import merge as merge_mod  # type: ignore[no-redef]
     from backend import review as review_mod  # type: ignore[no-redef]
     from backend import runtime_settings as runtime_settings  # type: ignore[no-redef]
+    from backend import wiki as wiki_mod  # type: ignore[no-redef]
 
 try:
     from sandboxes.providers_review import (
@@ -329,6 +337,7 @@ async def _lifespan(application: FastAPI):
     except Exception as exc:
         log.warning("router preload failed: %s", exc)
     await asyncio.to_thread(runtime_settings.refresh, True)
+    await asyncio.to_thread(doctor.log_startup)  # surface silent misconfiguration in the logs at boot
     _reap_stale_queued_runs()
     try:  # restore open-evaluation markers lost to a crash (or predating the index)
         await asyncio.to_thread(store.eval_reindex)
@@ -867,6 +876,18 @@ async def _bg_extract_merged_learnings(
         log.warning("merged PR learning extraction failed for %s#%d (%s)", repo, pr_number, type(exc).__name__)
 
 
+async def _bg_refresh_wiki_on_merge(repo: str) -> None:
+    """Refresh Repo Wiki index in the background after a PR merges, ONLY when
+    the repo has explicitly opted in (enabled=True and auto_update_on_merge=True)."""
+    try:
+        settings = await asyncio.to_thread(wiki_mod.get_wiki_settings, repo)
+        if not (settings.get("enabled") and settings.get("auto_update_on_merge")):
+            return
+        await wiki_mod.index_repo(repo, force=False)
+    except Exception as exc:
+        log.warning("wiki auto-refresh on merge failed for %s (%s)", repo, type(exc).__name__)
+
+
 async def _drafts_allowed_for_repo(repo: str, base_ref: str) -> bool:
     """Consult cached or base-branch `.pragent.yaml` `auto_review.drafts` (defaults to False)."""
     if not dm.valid_repo(repo):
@@ -1023,6 +1044,7 @@ async def _bg_handle_chat_mention(
             sender_is_bot=sender_is_bot,
             trigger_review_fn=_trigger_review,
             recompute_readiness_fn=_recompute_readiness,
+            autofix_mode=str(agent_cfg.get("autofix") or "suggest"),
         )
     except Exception as exc:
         log.warning("chat mention handler failed for %s#%d (%s)", repo, pr_number, type(exc).__name__)
@@ -1132,11 +1154,13 @@ _pending_runs = 0
 _pending_lock = threading.Lock()
 
 
-def _fail_run(run_id: str, message: str, retries: int = 3) -> None:
+def _fail_run(run_id: str, message: str, retries: int = 3, *, only_if_active: bool = False) -> None:
     for attempt in range(retries):
-        if _fail_run_once(run_id, message):
+        if _fail_run_once(run_id, message, only_if_active=only_if_active):
             return
         time.sleep(0.2 * (attempt + 1))
+    if only_if_active:
+        return  # never delete or overwrite a record we were only allowed to fail conditionally
     # Last resort so an undispatched record can't linger as "queued".
     try:
         store.rdelete(f"run:{run_id}")
@@ -1144,16 +1168,34 @@ def _fail_run(run_id: str, message: str, retries: int = 3) -> None:
         log.warning("could not remove undispatched run=%s: %s (reaper will fail it)", run_id, exc)
 
 
-def _fail_run_once(run_id: str, message: str) -> bool:
+def _fail_run_once(run_id: str, message: str, *, only_if_active: bool = False) -> bool:
+    key = f"run:{run_id}"
     try:
-        current = store.rget_json(f"run:{run_id}")
+        if only_if_active:
+            # Compare-and-set: a result stored by the pipeline between our read and write is never overwritten.
+            for _ in range(5):
+                raw = store.rget(key)
+                try:
+                    current = json.loads(raw) if raw else None
+                except ValueError:
+                    current = None
+                if not isinstance(current, dict) or current.get("status") not in ("queued", "running"):
+                    return True  # missing or already terminal: nothing to fail
+                logs = current.get("logs")
+                logs = [str(i) for i in logs] if isinstance(logs, list) else []
+                logs.append(f"ERROR: {message}")
+                current.update({"status": "failed", "finished_at": _now_iso(), "logs": logs})
+                if store.rset_if_equal(key, raw, json.dumps(current, separators=(",", ":"))):
+                    return True
+            return False
+        current = store.rget_json(key)
         if not isinstance(current, dict):
             current = {}
         logs = current.get("logs")
         logs = [str(i) for i in logs] if isinstance(logs, list) else []
         logs.append(f"ERROR: {message}")
         current.update({"status": "failed", "finished_at": _now_iso(), "logs": logs})
-        store.rset_json(f"run:{run_id}", current)
+        store.rset_json(key, current)
         return True
     except Exception as exc:
         log.warning("could not persist failure for run=%s: %s", run_id, exc)
@@ -1169,8 +1211,11 @@ def _dispatch_tracked(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str
             _pending_runs -= 1
 
 
-def enqueue_dispatch(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> None:
-    """Enqueue a run without blocking the request; the backlog is bounded."""
+def _enqueue_local(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str, lease: Any = None) -> None:
+    """Run in this process's bounded thread pool. Lost on restart (the reaper fails it); see ``durable``.
+
+    ``lease`` is a ``durable.Heartbeat`` already held for this run; it is released when the run ends or cannot start.
+    """
     global _pending_runs
     with _pending_lock:
         full = _pending_runs >= _MAX_PENDING_RUNS
@@ -1178,15 +1223,88 @@ def enqueue_dispatch(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str)
             _pending_runs += 1
     if full:
         log.error("dispatch run=%s rejected: queue full (%d)", run_id, _MAX_PENDING_RUNS)
+        if lease is not None:
+            lease.stop()
         _fail_run(run_id, "run queue is full; try again later")
         return
     try:
-        _RUN_EXECUTOR.submit(_dispatch_tracked, agent_cfg, pr, run_id)
+        if lease is not None:
+            _RUN_EXECUTOR.submit(_run_with_lease, agent_cfg, pr, run_id, lease)
+        else:
+            _RUN_EXECUTOR.submit(_dispatch_tracked, agent_cfg, pr, run_id)
     except RuntimeError as exc:  # executor already shut down
         with _pending_lock:
             _pending_runs -= 1
         log.error("dispatch run=%s could not be queued: %s", run_id, exc)
+        if lease is not None:
+            lease.stop()
         _fail_run(run_id, f"could not be queued: {exc}")
+
+
+def enqueue_dispatch(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> None:
+    """Enqueue a run without blocking the request; the backlog is bounded.
+
+    With a Pi Durable worker configured the run is persisted and handed to it, so it survives restarts. If the
+    worker did not accept it, this process executes it, but only after winning the run's lease so the worker and
+    the fallback can never both execute it. Blocking (HTTP to the worker): never call this on the event loop.
+    """
+    lease = None
+    if durable.enabled():
+        handoff = durable.dispatch(agent_cfg, pr, run_id)
+        if handoff.accepted:
+            return
+        lease = handoff.lease
+        log.warning("durable worker unavailable for run=%s; dispatching in-process", run_id)
+    _enqueue_local(agent_cfg, pr, run_id, lease)
+
+
+def _run_with_lease(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str, lease: Any) -> None:
+    try:
+        _dispatch_tracked(agent_cfg, pr, run_id)
+    finally:
+        lease.stop()
+
+
+def durable_ensure(run_id: str) -> str:
+    """Idempotently make sure ``run_id`` is being executed. Returns the state the durable worker acts on."""
+    global _pending_runs
+    record = store.rget_json(f"run:{run_id}")
+    if not isinstance(record, dict):
+        return "missing"
+    status = record.get("status")
+    if status == "failed":
+        return "failed"
+    if status not in ("queued", "running"):
+        return "done"
+    job = durable.load(run_id)
+    if job is None:
+        return "missing"
+    # Taken before queueing and kept alive from now on, so waiting for a free executor thread cannot let it lapse.
+    lease = durable.Heartbeat.acquire(run_id)
+    if lease is None:
+        return "running"  # another live execution holds the lease
+    # The run may have finished (and released its lease) between the status read above and this claim.
+    # Re-read under the lease so a completed review is never submitted a second time.
+    latest = store.rget_json(f"run:{run_id}")
+    latest_status = latest.get("status") if isinstance(latest, dict) else None
+    if latest_status not in ("queued", "running"):
+        lease.stop()
+        return "failed" if latest_status == "failed" else "done"
+    with _pending_lock:
+        full = _pending_runs >= _MAX_PENDING_RUNS
+        if not full:
+            _pending_runs += 1
+    if full:
+        lease.stop()
+        return "busy"
+    try:
+        _RUN_EXECUTOR.submit(_run_with_lease, *job, run_id, lease)
+    except RuntimeError:
+        with _pending_lock:
+            _pending_runs -= 1
+        lease.stop()
+        return "busy"
+    return "started"
 
 
 def dispatch_run(agent_cfg: dict[str, Any], pr: dict[str, Any], run_id: str) -> None:
@@ -1294,6 +1412,13 @@ def _reap_stale_queued_runs() -> None:
                 continue
             is_running = rec.get("status") == "running"
             run_cutoff = datetime.now(timezone.utc) - timedelta(seconds=STALE_RUNNING_S) if is_running else cutoff
+            owned = durable.enabled() and durable.has_job(str(rec.get("run_id") or ""))
+            if owned:
+                if durable.lease_alive(str(rec.get("run_id"))):
+                    continue  # an executing thread is heartbeating: a long review is not stale
+                # Queued or interrupted mid-run, either way the worker re-delivers it until its own deadline, so
+                # the generic 15 min / 60 min cutoffs must not fail it first (e.g. after a backend restart).
+                run_cutoff = datetime.now(timezone.utc) - timedelta(seconds=durable.max_age_seconds() + 3600)
             stamp = rec.get("started_at") if is_running and rec.get("started_at") else rec.get("created_at", "")
             try:
                 created = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
@@ -1325,6 +1450,10 @@ async def _reap_loop() -> None:
     while True:
         await asyncio.sleep(REAP_INTERVAL_S)
         await asyncio.to_thread(_reap_stale_queued_runs)
+        try:  # hand the durable worker any run staged but never accepted (crash between the two steps)
+            await asyncio.to_thread(durable.resubmit_orphans)
+        except Exception as exc:
+            log.warning("durable orphan resubmit failed: %s", exc)
         try:  # cloud fallback: decide deferred PRs the desktop did not pick up in time
             await decision_flow.sweep()
         except Exception as exc:
@@ -1445,6 +1574,10 @@ async def github_webhook(request: Request, tasks: BackgroundTasks) -> JSONRespon
                 repo_agent = await _find_repo_agent(repo_raw)
                 if repo_agent is None or repo_agent.get("memory_enabled", True):
                     tasks.add_task(_bg_extract_merged_learnings, repo_raw, closed_pr_num, base_ref_closed, repo_agent)
+                # Repo Wiki auto-refresh: strictly opt-in per repo
+                wiki_cfg = await asyncio.to_thread(wiki_mod.get_wiki_settings, repo_raw)
+                if wiki_cfg.get("enabled") and wiki_cfg.get("auto_update_on_merge"):
+                    tasks.add_task(_bg_refresh_wiki_on_merge, repo_raw)
 
     sender = payload.get("sender")
     if isinstance(sender, dict) and sender.get("type") == "Bot":
@@ -1643,7 +1776,11 @@ async def _create_runs(matched, repo, pr_number, sha, action, pr_ctx, run_ids, t
         pending.append((agent_cfg, run_id))
     # Dispatch only once every record is persisted.
     for agent_cfg, run_id in pending:
-        tasks.add_task(enqueue_dispatch, agent_cfg, pr_ctx.model_dump(), run_id)
+        if isinstance(tasks, _DirectTasks):
+            # Inline callers are on the event loop; enqueue_dispatch may block on the durable worker's HTTP call.
+            await asyncio.to_thread(enqueue_dispatch, agent_cfg, pr_ctx.model_dump(), run_id)
+        else:
+            tasks.add_task(enqueue_dispatch, agent_cfg, pr_ctx.model_dump(), run_id)
 
 
 class _DirectTasks:
@@ -1860,6 +1997,7 @@ def config_status(request: Request) -> dict[str, Any]:
         "opencode_go": {
             "configured": _configured(llm_key_for("opencode_go")[0], min_len=8),
         },
+        "doctor": doctor.diagnose(),
         "llm_provider": _get_llm_provider(),
         "model": _get_llm_model(),
         "auth_required": bool(_get_api_token()),
@@ -2467,7 +2605,38 @@ def health() -> dict[str, Any]:
         "store": store.backend_mode(),
         "redis_source": store.redis_source(),
         "model": _get_llm_model(),
+        "durable": {"enabled": durable.enabled()},
     }
+
+
+# ---------------------------------------------------------------------------
+# Internal: Pi Durable worker callbacks (authenticated with PI_DURABLE_TOKEN, never BACKEND_API_TOKEN)
+# ---------------------------------------------------------------------------
+
+
+def _require_durable(request: Request, run_id: str) -> None:
+    if not durable.enabled():
+        raise HTTPException(status_code=503, detail="durable worker is not configured")
+    if not durable.verify_token(request.headers.get("Authorization")):
+        raise HTTPException(status_code=401, detail="invalid or missing durable token")
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", run_id):
+        raise HTTPException(status_code=400, detail="invalid run id")
+
+
+@app.post("/internal/durable/runs/{run_id}/ensure")
+async def durable_ensure_run(run_id: str, request: Request) -> dict[str, str]:
+    _require_durable(request, run_id)
+    return {"state": await asyncio.to_thread(durable_ensure, run_id)}
+
+
+@app.post("/internal/durable/runs/{run_id}/give-up")
+async def durable_give_up(run_id: str, request: Request, body: dict[str, Any] = Body(default_factory=dict)) -> dict[str, bool]:
+    _require_durable(request, run_id)
+    reason = str(body.get("reason") or "durable worker gave up")[:200]
+    # Conditional: a run that completed in the meantime keeps its result.
+    await asyncio.to_thread(_fail_run, run_id, f"durable delivery abandoned: {reason}", only_if_active=True)
+    await asyncio.to_thread(durable.discard_job, run_id)
+    return {"ok": True}
 
 
 @app.get("/")
@@ -2515,6 +2684,7 @@ class MemoryCreateBody(BaseModel):
 class MemoryUpdateBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
+    kind: dm.MemoryKind | None = None
     text: str | None = Field(default=None, min_length=1, max_length=dm.MEMORY_TEXT_MAX)
     scope_globs: list[str] | None = Field(default=None, max_length=20)
     blocking: bool | None = None
@@ -2590,6 +2760,104 @@ def get_repo_memory_markdown(owner: str, name: str, request: Request) -> dict[st
     _require_auth(request)
     repo = _require_repo(owner, name)
     return {"repo": repo, "markdown": memory_mod.render_memory_markdown(repo)}
+
+
+class MemoryRecallBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    changed_paths: list[str] = Field(default_factory=list, max_length=200)
+    diff_text: str = Field(default="", max_length=50_000)
+    max_chars: int = Field(default=6000, ge=200, le=20_000)
+    include_pending: bool = False
+    include_org: bool = True
+
+
+class MemoryMergeBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    keep_id: str = Field(min_length=1, max_length=64)
+    merge_ids: list[str] = Field(min_length=1, max_length=20)
+    text: str | None = Field(default=None, max_length=dm.MEMORY_TEXT_MAX)
+    scope_globs: list[str] | None = Field(default=None, max_length=20)
+    blocking: bool | None = None
+    archive_merged: bool = True
+
+
+class MemoryDecayBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    stale_days: int = Field(default=14, ge=1, le=365)
+    decay_step: float = Field(default=0.15, ge=0.01, le=0.9)
+    archive_below: float = Field(default=0.35, ge=0.0, le=0.95)
+    dry_run: bool = False
+
+
+@app.post("/repos/{owner}/{name}/memory/recall")
+def simulate_repo_memory_recall(
+    owner: str, name: str, body: MemoryRecallBody, request: Request
+) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    return memory_mod.simulate_retrieval(
+        repo,
+        body.changed_paths,
+        body.diff_text,
+        max_chars=body.max_chars,
+        include_pending=body.include_pending,
+        include_org=body.include_org,
+    )
+
+
+@app.get("/repos/{owner}/{name}/memory/hygiene")
+def get_repo_memory_hygiene(
+    owner: str,
+    name: str,
+    request: Request,
+    stale_days: int = Query(default=14, ge=1, le=365),
+    overlap_threshold: float = Query(default=0.45, ge=0.1, le=0.95),
+) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    return memory_mod.analyze_hygiene(
+        repo, stale_days=stale_days, overlap_threshold=overlap_threshold
+    )
+
+
+@app.post("/repos/{owner}/{name}/memory/merge")
+def merge_repo_memories(
+    owner: str, name: str, body: MemoryMergeBody, request: Request
+) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    try:
+        return memory_mod.merge_memories(
+            repo,
+            body.keep_id,
+            body.merge_ids,
+            text=body.text,
+            scope_globs=body.scope_globs,
+            blocking=body.blocking,
+            archive_merged=body.archive_merged,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.post("/repos/{owner}/{name}/memory/decay")
+def decay_repo_memories(
+    owner: str, name: str, body: MemoryDecayBody, request: Request
+) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    return memory_mod.decay_stale_memories(
+        repo,
+        stale_days=body.stale_days,
+        decay_step=body.decay_step,
+        archive_below=body.archive_below,
+        dry_run=body.dry_run,
+    )
 
 
 @app.patch("/repos/{owner}/{name}/memory/{mem_id}")
@@ -2991,6 +3259,218 @@ def get_analytics(
         },
         "runs": run_counts,
     }
+
+
+# ---------------------------------------------------------------------------
+# Org-wide shared memory routes
+# ---------------------------------------------------------------------------
+
+
+def _require_org(org: str) -> str:
+    if not dm.valid_org(org):
+        raise HTTPException(status_code=400, detail="invalid organization name")
+    return org
+
+
+@app.get("/orgs/{org}/memory")
+def get_org_memory(
+    org: str,
+    request: Request,
+    status: str | None = Query(default=None),
+    kind: str | None = Query(default=None),
+) -> dict[str, Any]:
+    _require_auth(request)
+    clean_org = _require_org(org)
+    items = memory_mod.list_org_memories(clean_org, status=status or None, kind=kind or None)
+    return {"org": clean_org, "items": items}
+
+
+@app.post("/orgs/{org}/memory")
+def create_org_memory(org: str, body: MemoryCreateBody, request: Request) -> dict[str, Any]:
+    _require_auth(request)
+    clean_org = _require_org(org)
+    if body.id is not None and str(body.id).strip():
+        raise HTTPException(status_code=422, detail="id cannot be supplied when creating a memory entry")
+    payload = body.model_dump(exclude={"id"})
+    payload["source"] = "manual"
+    try:
+        return memory_mod.add_org_memory(clean_org, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@app.patch("/orgs/{org}/memory/{mem_id}")
+def patch_org_memory(
+    org: str, mem_id: str, body: MemoryUpdateBody, request: Request
+) -> dict[str, Any]:
+    _require_auth(request)
+    clean_org = _require_org(org)
+    clean_id = _require_mem_id(mem_id)
+    patch = body.model_dump(exclude_none=True)
+    try:
+        updated = memory_mod.update_org_memory(clean_org, clean_id, patch)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    if updated is None:
+        raise HTTPException(status_code=404, detail="org memory entry not found")
+    return updated
+
+
+@app.delete("/orgs/{org}/memory/{mem_id}")
+def delete_org_memory_route(org: str, mem_id: str, request: Request) -> dict[str, Any]:
+    _require_auth(request)
+    clean_org = _require_org(org)
+    clean_id = _require_mem_id(mem_id)
+    if not memory_mod.delete_org_memory(clean_org, clean_id):
+        raise HTTPException(status_code=404, detail="org memory entry not found")
+    return {"deleted": True}
+
+
+# ---------------------------------------------------------------------------
+# Repo Wiki routes (strictly opt-in per repository)
+# ---------------------------------------------------------------------------
+
+
+class WikiSettingsBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    enabled: bool | None = None
+    auto_update_on_merge: bool | None = None
+    drift_alerts: bool | None = None
+    sync_policy_changes: bool | None = None
+    cadence: Literal["every_merge", "daily", "weekly"] | None = None
+    ignored_paths: list[str] | str | None = None
+
+
+class WikiIndexBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    force: bool = False
+
+
+class WikiAskBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    question: str = Field(min_length=1, max_length=1000)
+
+
+@app.get("/repos/{owner}/{name}/wiki")
+def get_repo_wiki(owner: str, name: str, request: Request) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    return wiki_mod.get_wiki_state(repo)
+
+
+@app.put("/repos/{owner}/{name}/wiki/settings")
+def put_repo_wiki_settings(
+    owner: str, name: str, body: WikiSettingsBody, request: Request
+) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    patch = body.model_dump(exclude_none=True)
+    updated = wiki_mod.update_wiki_settings(repo, patch)
+    return {"repo": repo, "settings": updated, "has_index": wiki_mod.get_wiki_index(repo) is not None}
+
+
+@app.post("/repos/{owner}/{name}/wiki/index")
+async def trigger_repo_wiki_index(
+    owner: str,
+    name: str,
+    request: Request,
+    body: WikiIndexBody = Body(default_factory=WikiIndexBody),
+) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    await asyncio.to_thread(runtime_settings.refresh)
+    try:
+        index = await wiki_mod.index_repo(repo, force=body.force)
+        return {"repo": repo, "index": index}
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/repos/{owner}/{name}/wiki/index")
+def delete_repo_wiki_index(owner: str, name: str, request: Request) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    cleared = wiki_mod.clear_wiki_index(repo)
+    return {"repo": repo, "cleared": cleared}
+
+
+@app.post("/repos/{owner}/{name}/wiki/ask")
+async def ask_repo_wiki(
+    owner: str, name: str, body: WikiAskBody, request: Request
+) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    await asyncio.to_thread(runtime_settings.refresh)
+    try:
+        return await wiki_mod.ask_wiki(repo, body.question)
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+# ---------------------------------------------------------------------------
+# AI Coding Agent Fix routes ("Fix-It-For-Me")
+# ---------------------------------------------------------------------------
+
+
+class PullFixBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    fingerprints: list[str] = Field(default_factory=list, max_length=50)
+    scope: Literal["single", "all-critical", "all-major", "all", "instruction"] = "single"
+    instruction: str = Field(default="", max_length=2000)
+    mode: Literal["auto", "preview", "suggest", "stacked", "push"] = "preview"
+    author: str | None = Field(default=None, max_length=80)
+
+
+@app.post("/repos/{owner}/{name}/pulls/{pr_number}/fix")
+async def run_pull_ai_fix(
+    owner: str,
+    name: str,
+    pr_number: int,
+    request: Request,
+    body: PullFixBody = Body(default_factory=PullFixBody),
+) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    pr_num = _require_pr_number(pr_number)
+    await asyncio.to_thread(runtime_settings.refresh)
+
+    resolved_mode: dm.FixMode
+    if body.mode == "auto":
+        agent = await _find_repo_agent(repo)
+        agent_autofix = str((agent or {}).get("autofix") or "suggest")
+        resolved_mode = (
+            agent_autofix if agent_autofix in ("stacked", "push", "suggest") else "preview"
+        )  # type: ignore[assignment]
+    else:
+        resolved_mode = body.mode  # type: ignore[assignment]
+
+    return await autofix_mod.run_pr_fix(
+        repo,
+        pr_num,
+        fingerprints=body.fingerprints or None,
+        scope=body.scope,
+        instruction=body.instruction,
+        mode=resolved_mode,
+        author=body.author,
+    )
+
+
+@app.get("/repos/{owner}/{name}/pulls/{pr_number}/fixes")
+def list_pull_ai_fixes(
+    owner: str, name: str, pr_number: int, request: Request
+) -> dict[str, Any]:
+    _require_auth(request)
+    repo = _require_repo(owner, name)
+    pr_num = _require_pr_number(pr_number)
+    return {"repo": repo, "pr_number": pr_num, "items": autofix_mod.list_fix_runs(repo, pr_num)}
 
 
 # Decision layer routes: /autonomy, /daemon/*, /decisions/*

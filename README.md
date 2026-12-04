@@ -36,6 +36,7 @@ The installers are unsigned, so Windows SmartScreen may ask for confirmation.
 | `backend/` | FastAPI cloud control plane: native structured review engine (`backend/review/`), repo-specific memory (`backend/memory/`), deterministic merge-readiness scorer & PR inbox (`backend/merge/`), `@pr-agent` PR chat (`backend/chat.py`), GitHub App & event router, calibrated decider, sandbox runners, and Redis-backed shared state |
 | `cloudflare-worker/` | Free-tier edge receiver + cron for the cloud fallback (timing-safe dual-secret HMAC-SHA256 verification for `GITHUB_WEBHOOK_SECRET` + `GITHUB_APP_WEBHOOK_SECRET`, forwarding all 11 GitHub App events, KV retry queue, deferred-event sweep) |
 | `web/` | Web dashboard (React + [Clerk](https://clerk.com) auth) hosted on Cloudflare Workers: manage agents, PR inbox, runs, memory and settings, and enable the agent on more repositories. The Worker verifies the Clerk session and proxies to the backend so `BACKEND_API_TOKEN` stays server-side. See [`web/README.md`](web/README.md) |
+| `durable/` | Optional [Pi Durable](https://earendil.com/posts/pi-durable/) worker (Node, SQLite): crash-safe delivery of review runs so a backend restart or deploy no longer loses queued runs. Off unless `PI_DURABLE_URL` is set. See [`durable/README.md`](durable/README.md) |
 | `upstash-box/` | Node provisioner + Python cron script that auto-reviews open PRs on a schedule (runs on Upstash Box free tier) |
 | `.pr_agent.toml` | PR-Agent config for this repo (free OpenRouter model + `openrouter/free` fallback) |
 | `.github/workflows/pr-agent.yml` | PR-Agent GitHub Action for this repo |
@@ -510,7 +511,7 @@ uvicorn main:app --host 0.0.0.0 --port 8000
 ```
 
 On FastAPI Cloud, add the Redis Cloud integration in the app's Integrations tab; the
-platform injects `REDIS_URL` automatically and redeploys the backend. `redis>=5` is
+platform injects `REDIS_URL` automatically and redeploys the backend. `redis>=8.2` is
 declared in `pyproject.toml` and `backend/requirements.txt`.
 
 Health: `GET /health` · status: `GET /config/status` (auth when a token is set) · docs: `/docs`.
