@@ -22,7 +22,7 @@
     "OPENROUTER_REASONING_EFFORT": "high",
 
     // Optional Cloudflare AI Gateway (set both to route OpenRouter through AI Gateway)
-    "CF_ACCOUNT_ID": "",
+    "CF_ACCOUNT_ID": "6ce14db19e722769ce97f9a987066f4b",
     "CF_AI_GATEWAY_ID": "",
 
     // Agent review budgets tuned for high-reasoning models on Cloudflare Workflows Free Tier
@@ -52,7 +52,7 @@
     {
       "binding": "DB",
       "database_name": "helios-pr-agent-db",
-      "database_id": "REPLACE_WITH_D1_DATABASE_ID",
+      "database_id": "c9e41d69-7be0-4364-b9b8-e6d1ea76dbe3",
       "migrations_dir": "migrations"
     }
   ],

@@ -8,8 +8,8 @@ Cloudflare Workers multi-repo AI PR review agent forked from [`antongulin/robin`
 
 - **100% Cloudflare Free Tier Runtime:** Workers + Workflows + D1 (SQLite) + Vectorize + Workers AI embeddings (`@cf/baai/bge-base-en-v1.5`) + AI Gateway. No containers, no paid databases, no credit card required.
 - **OpenCode Go Primary -> OpenRouter Fallback:**
-  - **Primary:** OpenCode Go `deepseek-v4.1-flash` (*DeepSeek V4.1 Flash 1017*) with `reasoning_effort: "high"`, persistent per-review `x-opencode-session` UUID, and `reasoning_content` replay across tool turns.
-  - **Fallback:** OpenRouter `deepseek/deepseek-v4.1-flash-1017` (with `reasoning: { effort: "high", exclude: true }`, routed through Cloudflare AI Gateway when configured) + optional `openrouter/free` tertiary fallback.
+  - **Primary:** OpenCode Go `deepseek-v4.1-flash` (*DeepSeek V4.1 Flash 1017*) with `reasoning_effort: "high"`, persistent per-review `x-opencode-session` UUID, `reasoning_content` replay across tool turns, and an explicit 8k output cap. If reasoning still consumes the whole budget, the same provider is retried at `low` effort before any failover.
+  - **Fallback:** OpenRouter `deepseek/deepseek-v4.1-flash-1017` (with `reasoning: { effort: "low", exclude: true }` and a 4k cap, routed through Cloudflare AI Gateway when configured) + optional `openrouter/free` tertiary fallback.
 - **Deep `helios-xbox` Project Knowledge:**
   - Curated constitution covering WinUI 3, Win32 hooks (`AltTabHook`, `ShellHooks`), `XboxMode` / `Package.appxmanifest` / `CustomCapability.SCCD`, Win2D/Composition GPU lifecycle, SQLite WAL recovery, UWP Game Bar Widget, and `Install-Helios.ps1` rollback invariants.
   - Automatic incremental Vectorize RAG indexing on every push to `master`.

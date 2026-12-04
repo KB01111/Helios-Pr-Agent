@@ -96,6 +96,8 @@ export interface CompletionUsage {
 /** An explicitly truncated completion must not be accepted or retried unchanged. */
 export class CompletionLengthError extends Error {
   readonly finishReason = "length";
+  /** True when reasoning consumed the whole budget, so the next attempt should lower effort. */
+  readonly reasoningExhausted: boolean;
 
   constructor(readonly usage?: CompletionUsage) {
     const counts = usage
@@ -115,6 +117,7 @@ export class CompletionLengthError extends Error {
       `Incomplete LLM output (finish_reason=length${counts ? `; ${counts}` : ""}). Partial text and tool calls were discarded.${reasoningNote}`
     );
     this.name = "CompletionLengthError";
+    this.reasoningExhausted = reasoningExhausted;
   }
 }
 
@@ -329,6 +332,32 @@ export class LLMClient {
         );
       }
     }
+  }
+
+  /**
+   * Lower the reasoning effort after a completion was truncated because reasoning filled the
+   * output budget. The retry keeps the same provider and conversation, so a truncation does not
+   * immediately burn the next provider in the failover chain. Returns the new effort, or
+   * undefined when this model is already at its lowest supported level.
+   *
+   * OpenCode Go's DeepSeek V4.1 Flash accepts `max`, `high`, and `low` (not `medium`), so high
+   * steps straight to low there. Other OpenAI-compatible providers use the usual ladder.
+   */
+  downgradeReasoningEffort(): string | undefined {
+    if (!this.reasoningEffort || this.reasoningFallbackActive) return undefined;
+    const current = this.reasoningEffort.trim().toLowerCase();
+    let next: string | undefined;
+    if (this.openCodeGo) {
+      if (current === "max") next = "high";
+      else if (current === "high" || current === "medium") next = "low";
+    } else {
+      const ladder = ["max", "xhigh", "high", "medium", "low"];
+      const index = ladder.indexOf(current);
+      if (index >= 0 && index < ladder.length - 1) next = ladder[index + 1];
+    }
+    if (!next || next === current) return undefined;
+    this.reasoningEffort = next;
+    return next;
   }
 
   /** Optional parameters the current request shape includes, in fallback-check order. */
