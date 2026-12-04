@@ -133,6 +133,48 @@ function makeApi(getToken: TokenGetter) {
     bootstrapMemory: (repo: string) =>
       send<{ created: MemoryEntry[]; skipped: number }>("POST", `${repoPath(repo)}/memory/bootstrap`),
     memoryMarkdown: (repo: string) => get<{ markdown: string }>(`${repoPath(repo)}/memory/markdown`),
+    simulateMemoryRecall: (
+      repo: string,
+      body: { changed_paths: string[]; diff_text?: string; max_chars?: number; include_pending?: boolean; include_org?: boolean },
+    ) => send<MemoryRecallResult>("POST", `${repoPath(repo)}/memory/recall`, body),
+    memoryHygiene: (repo: string, stale_days = 14) =>
+      get<MemoryHygieneReport>(`${repoPath(repo)}/memory/hygiene?stale_days=${stale_days}`),
+    mergeMemories: (
+      repo: string,
+      body: { keep_id: string; merge_ids: string[]; text?: string; scope_globs?: string[]; blocking?: boolean; archive_merged?: boolean },
+    ) => send<{ kept: MemoryEntry; merged_ids: string[]; archived: boolean }>("POST", `${repoPath(repo)}/memory/merge`, body),
+    decayMemories: (repo: string, body?: { stale_days?: number; decay_step?: number; archive_below?: number; dry_run?: boolean }) =>
+      send<{ decayed_count: number; archived_count: number }>("POST", `${repoPath(repo)}/memory/decay`, body ?? {}),
+
+    orgMemory: (org: string) => get<{ org: string; items: MemoryEntry[] }>(`/orgs/${encodeURIComponent(org)}/memory`),
+    addOrgMemory: (org: string, m: Partial<MemoryEntry>) =>
+      send<MemoryEntry>("POST", `/orgs/${encodeURIComponent(org)}/memory`, m),
+    patchOrgMemory: (org: string, id: string, m: Partial<MemoryEntry>) =>
+      send<MemoryEntry>("PATCH", `/orgs/${encodeURIComponent(org)}/memory/${encodeURIComponent(id)}`, m),
+    deleteOrgMemory: (org: string, id: string) =>
+      del<{ deleted: boolean }>(`/orgs/${encodeURIComponent(org)}/memory/${encodeURIComponent(id)}`),
+
+    wiki: (repo: string) => get<WikiState>(`${repoPath(repo)}/wiki`),
+    saveWikiSettings: (repo: string, patch: Partial<WikiSettings>) =>
+      send<{ repo: string; settings: WikiSettings; has_index: boolean }>("PUT", `${repoPath(repo)}/wiki/settings`, patch),
+    indexWiki: (repo: string, force = false) =>
+      send<{ repo: string; index: WikiIndex }>("POST", `${repoPath(repo)}/wiki/index`, { force }),
+    clearWikiIndex: (repo: string) => del<{ repo: string; cleared: boolean }>(`${repoPath(repo)}/wiki/index`),
+    askWiki: (repo: string, question: string) =>
+      send<WikiAskResponse>("POST", `${repoPath(repo)}/wiki/ask`, { question }),
+
+    runPullFix: (
+      repo: string,
+      pr: number,
+      body: {
+        fingerprints?: string[];
+        scope?: "single" | "all-critical" | "all-major" | "all" | "instruction";
+        instruction?: string;
+        mode?: "auto" | "preview" | "suggest" | "stacked" | "push";
+      },
+    ) => send<FixRun>("POST", `${repoPath(repo)}/pulls/${pr}/fix`, body),
+    pullFixes: (repo: string, pr: number) =>
+      get<{ repo: string; pr_number: number; items: FixRun[] }>(`${repoPath(repo)}/pulls/${pr}/fixes`),
   };
 }
 
@@ -456,4 +498,143 @@ export interface MemoryList {
   repo: string;
   items: MemoryEntry[];
   profile?: { languages?: string[]; frameworks?: string[]; bootstrapped_at?: string } | null;
+}
+
+export interface MemoryRecallMatch {
+  entry: MemoryEntry & { inherited_org?: string | null };
+  score: number;
+  matched_globs: string[];
+  matched_keywords: string[];
+  specific_match: boolean;
+  char_cost: number;
+  inherited_org?: string | null;
+  included: boolean;
+  excluded_reason?: string | null;
+  breakdown: {
+    blocking: number;
+    keyword_overlap: number;
+    confidence: number;
+    recency: number;
+    specificity: number;
+  };
+}
+
+export interface MemoryRecallResult {
+  repo: string;
+  matches: MemoryRecallMatch[];
+  used_chars: number;
+  max_chars: number;
+  candidate_count: number;
+}
+
+export interface MemoryHygieneReport {
+  repo: string;
+  total_active_and_pending: number;
+  health_score: number;
+  duplicate_pairs: {
+    a: MemoryEntry;
+    b: MemoryEntry;
+    similarity: number;
+    shared_tokens: string[];
+    scopes_overlap: boolean;
+  }[];
+  contradictions: {
+    a: MemoryEntry;
+    b: MemoryEntry;
+    shared_topics: string[];
+    polarity_a: string;
+    polarity_b: string;
+  }[];
+  low_confidence: MemoryEntry[];
+  stale_entries: (MemoryEntry & { age_days: number })[];
+}
+
+export interface WikiSettings {
+  enabled: boolean;
+  auto_update_on_merge: boolean;
+  drift_alerts: boolean;
+  sync_policy_changes: boolean;
+  cadence: "every_merge" | "daily" | "weekly";
+  ignored_paths: string[];
+  enabled_at?: string | null;
+  updated_at?: string;
+}
+
+export interface WikiModule {
+  id: string;
+  label: string;
+  glob: string;
+  file_count: number;
+  primary_language: string;
+  role: string;
+  entrypoints: string[];
+  sample_files: string[];
+  memory_ids: string[];
+}
+
+export interface WikiIndex {
+  repo: string;
+  status: "ready" | "indexing" | "failed";
+  branch: string;
+  indexed_sha: string;
+  indexed_at: string;
+  file_count: number;
+  ignored_count: number;
+  truncated?: boolean;
+  module_count: number;
+  languages: { name: string; files: number; pct: number }[];
+  modules: WikiModule[];
+  key_files: string[];
+  pages: {
+    overview?: {
+      title: string;
+      summary: string;
+      ai_generated: boolean;
+      description?: string;
+      topics?: string[];
+      readme_excerpt?: string;
+    };
+    getting_started?: {
+      title: string;
+      commands: { test: string[]; build: string[]; lint: string[]; dev: string[] };
+      key_files: string[];
+    };
+  };
+  unchanged?: boolean;
+}
+
+export interface WikiState {
+  repo: string;
+  settings: WikiSettings;
+  has_index: boolean;
+  index: WikiIndex | null;
+}
+
+export interface WikiAskResponse {
+  repo: string;
+  question: string;
+  answer: string;
+  used_llm: boolean;
+  indexed: boolean;
+  references: { label: string; detail: string; section: string; badge?: string }[];
+}
+
+export interface FixRun {
+  id: string;
+  repo: string;
+  pr_number: number;
+  mode: "preview" | "suggest" | "stacked" | "push";
+  status: "preview" | "completed" | "failed" | "no_changes";
+  target: string;
+  finding_fingerprints: string[];
+  files_changed: string[];
+  summary: string;
+  diff: string;
+  branch?: string | null;
+  commit_sha?: string | null;
+  pr_url?: string | null;
+  pr_number_created?: number | null;
+  error?: string | null;
+  author?: string | null;
+  created_at: string;
 }

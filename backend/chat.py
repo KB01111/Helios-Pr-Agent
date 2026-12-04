@@ -27,6 +27,7 @@ try:  # cwd=backend
     import events
     import github_app
     import store
+    from autofix import service as autofix_service
     from memory import service as memory_service
     from sandboxes.providers_review import (
         DEFAULT_LLM_MODEL,
@@ -46,6 +47,7 @@ except ImportError:  # pragma: no cover - `uvicorn backend.main:app` from repo r
     from backend import events  # type: ignore[no-redef]
     from backend import github_app  # type: ignore[no-redef]
     from backend import store  # type: ignore[no-redef]
+    from backend.autofix import service as autofix_service  # type: ignore[no-redef]
     from backend.memory import service as memory_service  # type: ignore[no-redef]
     from backend.sandboxes.providers_review import (  # type: ignore[no-redef]
         DEFAULT_LLM_MODEL,
@@ -105,6 +107,9 @@ _COMMAND_ALIASES: dict[str, str] = {
     "security": "security",
     "audit": "security",
     "sec": "security",
+    "fix": "fix",
+    "autofix": "fix",
+    "fix-it": "fix",
 }
 
 _SEVERITY_RANK = {"critical": 4, "major": 3, "minor": 2, "nit": 1}
@@ -144,6 +149,7 @@ _HELP_TEXT = """**PR Agent commands**
 - `@pr-agent describe [apply]` *(or `summary`)* — Generate a structured PR description from the diff (`apply` updates the PR body)
 - `@pr-agent tests [focus]` *(or `generate-tests`)* — Generate targeted unit tests for the diff's edge cases
 - `@pr-agent security` *(or `audit`)* — Run a focused static + LLM security audit of the PR diff
+- `@pr-agent fix [fingerprint | all-critical | all | instruction]` *(or `autofix`)* — Generate and apply an AI coding agent fix (respects the agent's autofix mode: preview, stacked PR, or push)
 - `@pr-agent ask <question>` *(or any question after the mention)* — Ask about this PR grounded in the diff and repo memory
 - `@pr-agent help` — Show this command list"""
 
@@ -284,15 +290,8 @@ def _resolve_finding_target(
 
     supplied_ids = {int(t) for t in (in_reply_to, comment_id) if t and int(t) > 0}
 
-    # 1. Exact match by thread root (`in_reply_to`) or comment_id.
-    for target_id in (in_reply_to, comment_id):
-        if target_id and int(target_id) > 0:
-            tid = int(target_id)
-            for fp, item in findings:
-                if tid in _finding_comment_ids(item):
-                    return (fp, item), []
-
-    # 2. Match by explicit fingerprint or unique hex prefix in query (takes precedence over file fallback).
+    # 1. An explicit fingerprint in the command wins over the thread the reply
+    # is attached to; a user can reply on finding A and still target B.
     clean_query = str(query or "").strip().lower()
     if clean_query:
         prefix_tokens = _FP_PREFIX_TOKEN_RE.findall(clean_query)
@@ -307,6 +306,14 @@ def _resolve_finding_target(
             return None, list(matched_by_fp.values())
         if _contains_fingerprint_token(clean_query):
             return None, []
+
+    # 2. Fall back to the exact thread root (`in_reply_to`) or comment_id.
+    for target_id in (in_reply_to, comment_id):
+        if target_id and int(target_id) > 0:
+            tid = int(target_id)
+            for fp, item in findings:
+                if tid in _finding_comment_ids(item):
+                    return (fp, item), []
 
     # 3. Match by normalized file path (only when unambiguous — never guess by severity alone).
     norm_path = _norm_rel_path(path)
@@ -645,6 +652,7 @@ async def handle_pr_mention(
     sender_is_bot: bool = False,
     trigger_review_fn: Callable[..., Any] | None = None,
     recompute_readiness_fn: Callable[..., Any] | None = None,
+    autofix_mode: str = "suggest",
     github_token: str | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
@@ -1003,6 +1011,137 @@ async def handle_pr_mention(
                 if meta.get("ok")
                 else f"Static scanner found 0 deterministic hits. ({sec_text})"
             )
+
+    elif cmd == "fix":
+        raw_arg = arg.strip()
+        low_arg = raw_arg.lower()
+        effective_mode: dm.FixMode = (
+            autofix_mode
+            if autofix_mode in ("stacked", "push", "suggest")
+            else "preview"
+        )  # type: ignore[assignment]
+        if autofix_mode == "off":
+            effective_mode = "preview"
+
+        permission_downgraded = False
+        if effective_mode in ("push", "stacked"):
+            # Association alone does not prove repository write access; a
+            # read-only collaborator must not be able to modify the PR branch.
+            if not await events._actor_has_write_permission(repo, clean_author):
+                effective_mode = "preview"
+                permission_downgraded = True
+
+        target_fps: list[str] | None = None
+        fix_scope = "single"
+        fix_instruction = ""
+
+        if low_arg in ("all-critical", "critical"):
+            fix_scope = "all-critical"
+        elif low_arg in ("all-major", "major"):
+            fix_scope = "all-major"
+        elif low_arg == "all":
+            fix_scope = "all"
+        else:
+            matched, ambiguous = _resolve_finding_target(
+                repo,
+                pr_num,
+                comment_id=comment_id,
+                in_reply_to=in_reply_to,
+                path=path,
+                query=raw_arg,
+            )
+            if matched is not None:
+                target_fps = [matched[0]]
+                fix_scope = "single"
+                # If the user gave guidance after the fingerprint, forward only
+                # the remaining text; a fingerprint alone keeps instruction empty
+                # so the finding's direct suggestion still applies.
+                remainder = raw_arg
+                if remainder:
+                    for tok in _FP_PREFIX_TOKEN_RE.findall(remainder):
+                        if matched[0].lower().startswith(tok.lower()):
+                            remainder = re.sub(
+                                rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])",
+                                " ",
+                                remainder,
+                                count=1,
+                                flags=re.IGNORECASE,
+                            )
+                            break
+                    remainder = re.sub(r"\s+", " ", remainder).strip(" \t,;:-")
+                    if remainder:
+                        fix_instruction = remainder
+            elif ambiguous:
+                result["fix"] = {"status": "ambiguous"}
+                opts = "\n".join(
+                    f"- `{fp}` — {item.get('title') or '(untitled)'}"
+                    for fp, item in ambiguous[:5]
+                )
+                reply_text = (
+                    "Multiple findings match here; reply directly on a finding's thread, "
+                    "pass its fingerprint, or run `@pr-agent fix all-critical`:\n\n" + opts
+                )
+            elif raw_arg:
+                if _contains_fingerprint_token(raw_arg):
+                    # A mistyped/stale explicit fingerprint must not silently
+                    # become free-form guidance that edits other files.
+                    result["fix"] = {"status": "no_match"}
+                    reply_text = (
+                        "No open finding matched that fingerprint. "
+                        "Reply directly on the finding's thread or pass its current fingerprint."
+                    )
+                else:
+                    fix_scope = "instruction"
+                    fix_instruction = raw_arg
+            else:
+                fix_scope = "all-critical"
+
+        if not reply_text:
+            fix_run = await autofix_service.run_pr_fix(
+                repo,
+                pr_num,
+                fingerprints=target_fps,
+                scope=fix_scope,
+                instruction=fix_instruction,
+                mode=effective_mode,
+                author=clean_author,
+                token=token,
+                client=client,
+            )
+            result["fix"] = fix_run
+            f_status = fix_run.get("status")
+            if f_status == "completed":
+                files_str = ", ".join(f"`{f}`" for f in (fix_run.get("files_changed") or []))
+                if fix_run.get("pr_url"):
+                    reply_text = (
+                        f"Opened stacked AI fix PR: {fix_run['pr_url']}\n\n"
+                        f"**Summary:** {fix_run.get('summary')}\n"
+                        f"**Files:** {files_str} · commit `{(fix_run.get('commit_sha') or '')[:8]}`"
+                    )
+                else:
+                    reply_text = (
+                        f"Pushed AI fix commit `{(fix_run.get('commit_sha') or '')[:8]}` to `{fix_run.get('branch')}`.\n\n"
+                        f"**Summary:** {fix_run.get('summary')}\n"
+                        f"**Files:** {files_str}"
+                    )
+            elif f_status == "preview":
+                diff_preview = str(fix_run.get("diff") or "").strip()[:3500]
+                mode_note = (
+                    "*(You do not have write/maintain/admin permission on this repository, so this "
+                    "fix is shown as a preview only.)*"
+                    if permission_downgraded
+                    else "*(Agent autofix mode is set to `suggest`/`off` — showing diff preview only. "
+                    "Switch the agent to `stacked` or `push` in the dashboard to commit automatically.)*"
+                )
+                reply_text = (
+                    f"### AI Coding Agent Fix Preview (`{fix_run['id']}`)\n"
+                    f"{fix_run.get('summary')}\n\n"
+                    f"```diff\n{diff_preview}\n```\n\n{mode_note}"
+                )
+            elif f_status == "no_changes":
+                reply_text = str(fix_run.get("summary") or "No matching open findings to fix on this PR.")
+            else:
+                reply_text = f"AI fix failed: {fix_run.get('error') or 'unknown error'}"
 
     elif cmd == "ask":
         if not arg.strip():
