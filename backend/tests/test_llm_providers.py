@@ -236,7 +236,7 @@ def test_exhausted_opencode_free_quota_uses_configured_free_fallback(monkeypatch
 
     assert asyncio.run(call_llm([], repo="owner/repo", pr_number=1, client=Client())) == "reviewed"
     assert calls[-1] == (
-        "https://openrouter.ai/api/v1/chat/completions", "Bearer openrouter-key", "openrouter/free"
+        "https://openrouter.ai/api/v1/chat/completions", "Bearer openrouter-key", "google/gemma-4-26b-a4b-it:free"
     )
 
 

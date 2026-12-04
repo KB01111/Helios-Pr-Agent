@@ -329,8 +329,9 @@ async def call_llm(
 
     async def _post(http_client: Any, target_model: str, use_json_mode: bool) -> Any:
         payload: dict[str, Any] = {"model": target_model, "messages": messages}
-        if llm_provider == "openrouter" and target_model == OPENROUTER_FALLBACK_MODEL:
+        if llm_provider == "openrouter" and (target_model == OPENROUTER_FALLBACK_MODEL or target_model.endswith(":free")):
             payload["max_tokens"] = 3500
+            payload["reasoning"] = {"effort": "low"}
         if use_json_mode:
             payload["response_format"] = {"type": "json_object"}
         started = time.monotonic()
@@ -362,16 +363,16 @@ async def call_llm(
     try:
         resp = await _post(http_client, send_model, json_mode)
         if llm_provider == "opencode_go" and send_model == "deepseek-v4.1-flash-free" and resp.status_code == 429:
-            free_provider, _, free_key, _ = resolve_llm_runtime(provider="openrouter", model=OPENROUTER_FALLBACK_MODEL)
+            free_model = "google/gemma-4-26b-a4b-it:free"
+            free_provider, _, free_key, _ = resolve_llm_runtime(provider="openrouter", model=free_model)
             if free_key:
                 llm_provider = free_provider
                 llm_key = free_key
-                llm_url, free_headers, send_model = llm_chat_request(free_provider, OPENROUTER_FALLBACK_MODEL, repo, pr_number)
+                llm_url, free_headers, send_model = llm_chat_request(free_provider, free_model, repo, pr_number)
                 req_headers = {"Authorization": f"Bearer {free_key}", "Content-Type": "application/json", **free_headers}
                 if logs is not None:
                     logs.append("review: OpenCode free quota exhausted; using the configured OpenRouter free route.")
-                resp = await _post(http_client, send_model, False)
-                json_mode = False
+                resp = await _post(http_client, send_model, json_mode)
         # Some free models/endpoints reject response_format; retry once without it.
         if json_mode and resp.status_code in (400, 422):
             if logs is not None:
